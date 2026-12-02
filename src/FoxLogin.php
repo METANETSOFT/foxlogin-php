@@ -187,22 +187,53 @@ final class FoxLogin
     }
 
     /**
-     * @param array{email: string, code: string} $input
+     * Posts a sign-in-shaped request and returns either the signed-in user (stored) or a
+     * second-factor challenge (nothing stored).
+     *
+     * @param array<string, mixed> $body
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    public function verifySignUp(array $input): User
+    private function completeSignIn(string $path, array $body): array
     {
-        $data = $this->post('/v1/client/sign_up/verify', $input) ?? [];
+        $data = $this->post($path, $body) ?? [];
+        if (($data['status'] ?? null) === 'mfa_required') {
+            return ['status' => 'mfa_required', 'mfaToken' => (string) $data['mfa_token']];
+        }
         $session = Session::fromArray($data);
         $this->save($session->user, $session->tokens);
-        return $session->user;
+        return ['status' => 'signed_in', 'user' => $session->user];
+    }
+
+    /**
+     * @param array{email: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     */
+    public function verifySignUp(array $input): array
+    {
+        return $this->completeSignIn('/v1/client/sign_up/verify', $input);
     }
 
     /**
      * @param array{email: string, password: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    public function signIn(array $input): User
+    public function signIn(array $input): array
     {
-        $data = $this->post('/v1/client/sign_in', $input) ?? [];
+        return $this->completeSignIn('/v1/client/sign_in', $input);
+    }
+
+    /**
+     * Second step when a sign-in-shaped call returned `mfa_required`: a TOTP or recovery code.
+     * Stores the session.
+     *
+     * @param array{mfaToken: string, code: string} $input
+     */
+    public function verifyMfa(array $input): User
+    {
+        $data = $this->post('/v1/client/sign_in/mfa', [
+            'mfa_token' => $input['mfaToken'],
+            'code' => $input['code'],
+        ]) ?? [];
         $session = Session::fromArray($data);
         $this->save($session->user, $session->tokens);
         return $session->user;
@@ -225,13 +256,11 @@ final class FoxLogin
      * Signs in with the emailed code (passwordless).
      *
      * @param array{email: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    public function signInWithCode(array $input): User
+    public function signInWithCode(array $input): array
     {
-        $data = $this->post('/v1/client/sign_in/email_code/verify', $input) ?? [];
-        $session = Session::fromArray($data);
-        $this->save($session->user, $session->tokens);
-        return $session->user;
+        return $this->completeSignIn('/v1/client/sign_in/email_code/verify', $input);
     }
 
     /**
@@ -251,13 +280,11 @@ final class FoxLogin
      * Sets the new password with the emailed code, ends all other sessions and signs in.
      *
      * @param array{email: string, code: string, password: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    public function confirmPasswordReset(array $input): User
+    public function confirmPasswordReset(array $input): array
     {
-        $data = $this->post('/v1/client/password_reset/confirm', $input) ?? [];
-        $session = Session::fromArray($data);
-        $this->save($session->user, $session->tokens);
-        return $session->user;
+        return $this->completeSignIn('/v1/client/password_reset/confirm', $input);
     }
 
     /**

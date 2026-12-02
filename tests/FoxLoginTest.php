@@ -32,8 +32,9 @@ final class FoxLoginTest extends TestCase
             $states[] = $state['status'];
         });
 
-        $user = $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
-        self::assertSame('usr_eu_1', $user->id);
+        $result = $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
+        self::assertSame('signed_in', $result['status']);
+        self::assertSame('usr_eu_1', $result['user']->id);
         self::assertSame('pk_live_eu_x', $http->lastRequest()->getHeaderLine('X-Fox-Publishable-Key'));
         self::assertSame('at1', $fox->getToken());
         self::assertSame(['signed_in'], $states);
@@ -130,6 +131,25 @@ final class FoxLoginTest extends TestCase
             '/v1/client/password_reset',
             '/v1/client/password_reset/confirm',
         ], $paths);
+    }
+
+    public function testMfaRequiredIsReturnedNothingStoredAndVerifyMfaFinishesSignIn(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, ['status' => 'mfa_required', 'mfa_token' => 'mfa_abc']);
+        $http->queue(200, array_merge(['user' => Fixtures::user()], Fixtures::pair(9)));
+
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        $result = $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
+        self::assertSame(['status' => 'mfa_required', 'mfaToken' => 'mfa_abc'], $result);
+        self::assertSame('signed_out', $fox->state()['status']);
+
+        $user = $fox->verifyMfa(['mfaToken' => $result['mfaToken'], 'code' => '123456']);
+        self::assertSame('usr_eu_1', $user->id);
+        self::assertSame('at9', $fox->getToken());
+
+        self::assertSame('mfa_abc', $http->lastRequestBody()['mfa_token'] ?? null);
     }
 
     public function testBaseUrlCanBeOverridden(): void

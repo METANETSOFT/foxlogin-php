@@ -21,9 +21,14 @@ $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...']);
 
 $fox->signUp(['email' => 'a@b.com', 'password' => 'secret', 'country' => 'DE']);
 // -> ['status' => 'verification_sent'], sent by email
-$user = $fox->verifySignUp(['email' => 'a@b.com', 'code' => '123456']);
+$fox->verifySignUp(['email' => 'a@b.com', 'code' => '123456']);
 
-$user = $fox->signIn(['email' => 'a@b.com', 'password' => 'secret']);
+$result = $fox->signIn(['email' => 'a@b.com', 'password' => 'secret']);
+if ($result['status'] === 'mfa_required') {
+    $user = $fox->verifyMfa(['mfaToken' => $result['mfaToken'], 'code' => readline('Code: ')]);
+} else {
+    $user = $result['user'];
+}
 $token = $fox->getToken(); // refreshes automatically when near expiry; send as Bearer <token>
 
 $fox->onChange(function (array $state): void {
@@ -32,6 +37,10 @@ $fox->onChange(function (array $state): void {
 
 $fox->signOut();
 ```
+
+`signIn()`, `verifySignUp()`, `signInWithCode()` and `confirmPasswordReset()` all return this
+same `['status' => 'signed_in', 'user' => User]` or `['status' => 'mfa_required', 'mfaToken' =>
+string]` shape — `mfa_required` means nothing was stored yet, and `verifyMfa()` finishes it.
 
 Passwordless sign-in and password reset are also available:
 
