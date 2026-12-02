@@ -8,7 +8,12 @@ use FoxLogin\Http\JsonClient;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 
-/** Management API client for your backend. */
+/**
+ * Management API client for your backend.
+ *
+ * Pass a secret key (`sk_live_…`) for one application, or an organization API key
+ * (`fk_live_…`) for all applications. Creating applications needs an organization key.
+ */
 final class FoxLoginAdmin
 {
     private string $base;
@@ -16,13 +21,20 @@ final class FoxLoginAdmin
     private JsonClient $http;
 
     /**
-     * @param array{apiKey: string, baseUrl?: string, httpClient?: ClientInterface} $options
+     * `secretKey` and `apiKey` are the same option; `secretKey` wins when both are set.
+     *
+     * @param array{apiKey?: string, secretKey?: string, baseUrl?: string, httpClient?: ClientInterface} $options
+     * @throws FoxLoginError `invalid_api_key` when the key starts with neither `sk_` nor `fk_`.
      */
     public function __construct(array $options)
     {
-        $apiKey = $options['apiKey'] ?? '';
-        if (!is_string($apiKey) || !str_starts_with($apiKey, 'fk_')) {
-            throw new FoxLoginError(0, 'invalid_api_key', 'Use a tenant API key (fk_live_...).');
+        $apiKey = $options['secretKey'] ?? $options['apiKey'] ?? '';
+        if (!is_string($apiKey) || !(str_starts_with($apiKey, 'sk_') || str_starts_with($apiKey, 'fk_'))) {
+            throw new FoxLoginError(
+                0,
+                'invalid_api_key',
+                'Use a secret key (sk_live_…) or an organization API key (fk_live_…).'
+            );
         }
         $this->key = $apiKey;
         $this->base = rtrim($options['baseUrl'] ?? TokenVerifier::ISSUER, '/');

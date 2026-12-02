@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 — 2026-12-02
+
+- `FoxLoginAdmin` accepts per-application secret keys (`sk_live_…`) as well as organization API
+  keys (`fk_live_…`). Other keys throw `FoxLoginError` with code `invalid_api_key`. New
+  `secretKey` option, same as `apiKey`.
+
 ## 0.3.0 — 2026-12-02
 
 - **Breaking:** `signIn()`, `verifySignUp()`, `signInWithCode()` and `confirmPasswordReset()`

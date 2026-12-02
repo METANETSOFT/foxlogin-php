@@ -6,6 +6,7 @@ namespace FoxLogin\Tests;
 
 use FoxLogin\FoxLoginAdmin;
 use FoxLogin\FoxLoginError;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class FoxLoginAdminTest extends TestCase
@@ -31,9 +32,45 @@ final class FoxLoginAdminTest extends TestCase
         }
     }
 
-    public function testRejectsANonTenantApiKey(): void
+    public function testAcceptsASecretKeyAndSendsItAsBearer(): void
     {
-        $this->expectException(FoxLoginError::class);
-        new FoxLoginAdmin(['apiKey' => 'pk_live_eu_x']);
+        $http = new MockHttp();
+        $http->queue(200, Fixtures::user());
+        $http->queue(200, Fixtures::user());
+
+        $admin = new FoxLoginAdmin(['apiKey' => 'sk_live_eu_x', 'httpClient' => $http->client, 'baseUrl' => 'https://api.test']);
+        self::assertSame('usr_eu_1', $admin->getUser('app_1', 'usr_eu_1')->id);
+        self::assertSame('Bearer sk_live_eu_x', $http->lastRequest()->getHeaderLine('Authorization'));
+
+        $alias = new FoxLoginAdmin(['secretKey' => 'sk_live_eu_y', 'httpClient' => $http->client, 'baseUrl' => 'https://api.test']);
+        $alias->getUser('app_1', 'usr_eu_1');
+        self::assertSame('Bearer sk_live_eu_y', $http->lastRequest()->getHeaderLine('Authorization'));
+    }
+
+    /**
+     * @return array<string, array{0: array<string, string>}>
+     */
+    public static function invalidKeys(): array
+    {
+        return [
+            'publishable key' => [['apiKey' => 'pk_live_eu_x']],
+            'publishable key as secretKey' => [['secretKey' => 'pk_live_eu_x']],
+            'no key' => [[]],
+        ];
+    }
+
+    /**
+     * @param array<string, string> $options
+     */
+    #[DataProvider('invalidKeys')]
+    public function testRejectsKeysThatAreNotSecretOrOrganizationKeys(array $options): void
+    {
+        try {
+            new FoxLoginAdmin($options);
+            self::fail('Expected a FoxLoginError.');
+        } catch (FoxLoginError $e) {
+            self::assertSame('invalid_api_key', $e->getErrorCode());
+            self::assertSame('Use a secret key (sk_live_…) or an organization API key (fk_live_…).', $e->getMessage());
+        }
     }
 }

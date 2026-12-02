@@ -88,10 +88,22 @@ try {
 ```php
 use FoxLogin\FoxLoginAdmin;
 
-$admin = new FoxLoginAdmin(['apiKey' => 'fk_live_...']);
-$app = $admin->createApplication(['name' => 'My App', 'region' => 'EU']);
-$user = $admin->createUser($app->id, ['email' => 'a@b.com', 'country' => 'DE']);
+// A secret key (sk_live_...) belongs to one application. Copy it from the application's API keys tab.
+$admin = new FoxLoginAdmin(['secretKey' => getenv('FOXLOGIN_SECRET_KEY')]);
+$user = $admin->createUser('app_...', ['email' => 'a@b.com', 'country' => 'DE']);
 ```
+
+A secret key works only inside its own application, within the role you gave it (Full access,
+Read and write users, Read only). For work across applications, such as creating a new
+application, use an organization API key (`fk_live_...`, page "API keys" in the dashboard).
+`apiKey` and `secretKey` are the same option.
+
+```php
+$org = new FoxLoginAdmin(['apiKey' => getenv('FOXLOGIN_API_KEY')]);
+$app = $org->createApplication(['name' => 'My App', 'region' => 'EU']);
+```
+
+Keep both keys on your server. Never ship them to a browser or app.
 
 ### Laravel middleware
 
