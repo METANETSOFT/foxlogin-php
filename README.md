@@ -1,0 +1,153 @@
+# FoxLogin for PHP
+
+Official PHP SDK for [Fox Login](https://foxlogin.app): browser/app client (sign-up, sign-in,
+sessions) and server-side token verification + management API.
+
+## Install
+
+```bash
+composer require metanetsoft/foxlogin
+```
+
+Requires PHP >= 8.1 with the `sodium` extension (bundled with PHP by default; verify with
+`php -m | grep sodium`).
+
+## Client quick start (end users — publishable key)
+
+```php
+use FoxLogin\FoxLogin;
+
+$fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...']);
+
+$fox->signUp(['email' => 'a@b.com', 'password' => 'secret', 'country' => 'DE']);
+// -> ['status' => 'verification_sent'], sent by email
+$user = $fox->verifySignUp(['email' => 'a@b.com', 'code' => '123456']);
+
+$user = $fox->signIn(['email' => 'a@b.com', 'password' => 'secret']);
+$token = $fox->getToken(); // refreshes automatically when near expiry; send as Bearer <token>
+
+$fox->onChange(function (array $state): void {
+    // $state is ['status' => 'signed_in', 'user' => User] or ['status' => 'signed_out']
+});
+
+$fox->signOut();
+```
+
+Passwordless sign-in and password reset are also available:
+
+```php
+$fox->sendSignInCode(['email' => 'a@b.com']);
+$fox->signInWithCode(['email' => 'a@b.com', 'code' => '123456']);
+
+$fox->startPasswordReset(['email' => 'a@b.com']);
+$fox->confirmPasswordReset(['email' => 'a@b.com', 'code' => '654321', 'password' => 'new-secret']);
+```
+
+### Session storage
+
+The session (refresh token, access token, user) is kept via a `FoxLogin\SessionStorage`.
+`MemoryStorage` (the default) keeps it only for the lifetime of the PHP process — fine for a
+single request/response cycle driven purely by a cookie your own backend issues. For a
+server-rendered app that should remember the session across requests in the same PHP session, use
+`PhpSessionStorage` (start `session_start()` first):
+
+```php
+use FoxLogin\FoxLogin;
+use FoxLogin\PhpSessionStorage;
+
+session_start();
+$fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...', 'storage' => new PhpSessionStorage()]);
+```
+
+Implement `FoxLogin\SessionStorage` yourself to store it anywhere else (Redis, an encrypted
+cookie, ...).
+
+## Server quick start (your backend — verify tokens, manage users)
+
+```php
+use FoxLogin\TokenVerifier;
+use FoxLogin\FoxLoginError;
+
+try {
+    $claims = TokenVerifier::verifyToken($bearerToken, ['applicationId' => 'app_123']);
+    // $claims->sub is the user id, $claims->rgn the region, $claims->labels custom labels.
+} catch (FoxLoginError $e) {
+    // $e->getErrorCode(): 'invalid_token' | 'wrong_application', $e->getStatus() === 401
+}
+```
+
+```php
+use FoxLogin\FoxLoginAdmin;
+
+$admin = new FoxLoginAdmin(['apiKey' => 'fk_live_...']);
+$app = $admin->createApplication(['name' => 'My App', 'region' => 'EU']);
+$user = $admin->createUser($app->id, ['email' => 'a@b.com', 'country' => 'DE']);
+```
+
+### Laravel middleware
+
+```php
+<?php
+// app/Http/Middleware/VerifyFoxLoginToken.php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use FoxLogin\FoxLoginError;
+use FoxLogin\TokenVerifier;
+use Illuminate\Http\Request;
+
+class VerifyFoxLoginToken
+{
+    public function handle(Request $request, Closure $next)
+    {
+        $token = $request->bearerToken();
+        if ($token === null) {
+            return response()->json(['error' => ['code' => 'missing_token']], 401);
+        }
+
+        try {
+            $claims = TokenVerifier::verifyToken($token, [
+                'applicationId' => config('services.foxlogin.application_id'),
+            ]);
+        } catch (FoxLoginError $e) {
+            return response()->json(['error' => ['code' => $e->getErrorCode()]], $e->getStatus());
+        }
+
+        $request->attributes->set('foxlogin_claims', $claims);
+        return $next($request);
+    }
+}
+```
+
+Register it in `bootstrap/app.php` (or `app/Http/Kernel.php` on Laravel <= 10) and apply it to any
+route group that requires a signed-in user:
+
+```php
+Route::middleware('foxlogin')->group(function () {
+    Route::get('/me', fn (Request $request) => $request->attributes->get('foxlogin_claims'));
+});
+```
+
+## Errors
+
+Every failed call throws `FoxLogin\FoxLoginError` with `getStatus()`, `getErrorCode()`,
+`getMessage()`, `isRetryable()`, `getRetryAfter()` (seconds, from `Retry-After`), `getRegion()`
+and `getDetails()` (e.g. `['user_id' => '...']` on `email_exists`).
+
+## Testing your own code against this SDK
+
+Inject a Guzzle client built on `GuzzleHttp\Handler\MockHandler` via the `httpClient` option on
+both `FoxLogin` and `FoxLoginAdmin` — see `tests/MockHttp.php` in this repository for the helper
+used by the SDK's own test suite.
+
+## Development
+
+```bash
+composer install
+vendor/bin/phpunit
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
