@@ -1,7 +1,7 @@
 {
     "name": "metanetsoft/foxlogin",
     "description": "Official PHP SDK for Fox Login: client-side sign-up/sign-in sessions and server-side token verification + management API.",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "type": "library",
     "license": "MIT",
     "homepage": "https://foxlogin.app",

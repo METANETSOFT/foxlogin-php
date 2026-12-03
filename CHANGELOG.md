@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-03
 
 - Require `firebase/php-jwt` `^7.0`. Every 6.x release is flagged by a security advisory
   (PKSA-y2cr-5h3j-g3ys), so Composer refuses to install it and CI could not resolve
