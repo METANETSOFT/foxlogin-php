@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 — 2026-12-04
+
+This release also brings the JavaScript SDK's 0.5.0 changes (there was no PHP 0.5.0).
+
+- Multi-region: users are stored in their country's region. `signUp` sends to the region of
+  `country` (and retries once at the region named by a `wrong_region` answer); `signIn`, email
+  codes and password reset ask `/v1/client/locate` first; refresh, sign-out, 2FA and profile
+  calls go to the session's region; `exchangeGoogleCode($code, $region)` takes `fox_region`.
+  New `regionForCountry($country)`, the `regionHosts` option and `AppConfig::$regions`;
+  `getAppConfig()` is cached per instance.
+- `Validate::isValidEmail`, `Validate::isValidPhone`, `Validate::normalizePhone`,
+  `Validate::isValidUsername` (international phone numbers with the country code) and
+  `checkAvailability(['field' => …, 'value' => …])` for usernames and phone numbers. `signUp`
+  rejects a malformed email (`invalid_email`) or phone (`invalid_field`) before sending.
+- `getProfile()` and `updateProfile(['name' => …, 'profile' => […]])`: the signed-in user reads
+  and changes their own details (only fields the application marks "user can edit").
+
 ## 0.4.1 — 2026-12-03
 
 - Require `firebase/php-jwt` `^7.0`. Every 6.x release is flagged by a security advisory

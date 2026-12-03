@@ -26,7 +26,16 @@ final class AppConfig
          */
         public readonly array $userFields,
         /** @var array{mode: string, countries: array<int, string>} */
-        public readonly array $countryRestriction
+        public readonly array $countryRestriction,
+        /**
+         * Users live in their country's region: the host of each region (`hosts`, e.g.
+         * `['EU' => 'https://eu.auth.foxlogin.app', 'TR' => 'https://tr.auth.foxlogin.app']`),
+         * the country -> region map (`countries`, e.g. `['TR' => 'TR']`) and the region of every
+         * other country (`default`). `null` when the server does not send it.
+         *
+         * @var array{hosts: array<string, string>, countries: array<string, string>, default: string}|null
+         */
+        public readonly ?array $regions = null
     ) {
     }
 
@@ -48,7 +57,14 @@ final class AppConfig
             ],
             is_array($data['country_restriction'] ?? null)
                 ? $data['country_restriction']
-                : ['mode' => 'all', 'countries' => []]
+                : ['mode' => 'all', 'countries' => []],
+            is_array($data['regions'] ?? null)
+                ? [
+                    'hosts' => is_array($data['regions']['hosts'] ?? null) ? $data['regions']['hosts'] : [],
+                    'countries' => is_array($data['regions']['countries'] ?? null) ? $data['regions']['countries'] : [],
+                    'default' => (string) ($data['regions']['default'] ?? 'EU'),
+                ]
+                : null
         );
     }
 

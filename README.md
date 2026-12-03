@@ -71,6 +71,33 @@ $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...', 'storage' => new PhpS
 Implement `FoxLogin\SessionStorage` yourself to store it anywhere else (Redis, an encrypted
 cookie, ...).
 
+### Where users are stored
+
+You never pick a region. Each user is stored in the region of the country they choose at
+sign-up (Türkiye → TR, every other country → EU), and the SDK sends every call to the right
+place: sign-up to the country's region, sign-in and codes to the region that has the address,
+session calls (refresh, sign-out, 2FA, profile) to the user's region. Your code is the same for
+every user. `$fox->regionForCountry('TR')` tells you the region of a country; the
+`regionHosts` option (e.g. `['EU' => 'http://localhost:8081', 'TR' => 'http://localhost:8082']`)
+overrides region hosts for tests or self-hosting.
+
+### Check input before sending
+
+```php
+use FoxLogin\Validate;
+
+Validate::isValidEmail('ayse@anka.com.tr');      // true
+Validate::normalizePhone('+90 532 123 45 67');   // '+905321234567' (the country code is required)
+Validate::isValidPhone('0532 123 45 67');        // false
+Validate::isValidUsername('ece_k');              // true
+$fox->checkAvailability(['field' => 'username', 'value' => 'ece']); // ['available' => true, …]
+```
+
+`checkAvailability` works for usernames and phone numbers (unique in the application across all
+regions). Email addresses are never checked this way, so nobody can find out which addresses have
+accounts. `signUp()` rejects a malformed email (`invalid_email`) or profile phone
+(`invalid_field`) before sending anything.
+
 ### Sign in with Google
 
 ```php
@@ -83,7 +110,8 @@ header('Location: ' . $fox->googleSignInUrl([
 
 // https://your.app/auth/callback — compare $_GET['state'] with $_SESSION['fox_state'] first, then:
 if (isset($_GET['fox_code'])) {
-    $result = $fox->exchangeGoogleCode($_GET['fox_code']);          // signed_in or mfa_required
+    // signed_in or mfa_required; fox_region names the region that issued the code
+    $result = $fox->exchangeGoogleCode($_GET['fox_code'], $_GET['fox_region'] ?? null);
 } elseif (($_GET['fox_status'] ?? '') === 'country_required') {
     $result = $fox->completeGoogleSignUp(['ticket' => $_GET['fox_ticket'], 'country' => 'TR']); // ask the user
 } elseif (isset($_GET['fox_error'])) {
@@ -108,6 +136,16 @@ $fox->signUp([
 A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
 (400) or `field_taken` (409); `$e->getDetails()['field']` names the field. A sign-in method that
 is off answers `method_disabled` (403). `User::$profile` holds the field values.
+
+### Users edit their profile
+
+```php
+$me = $fox->getProfile();
+$fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]); // only "user can edit" fields
+```
+
+Both need a signed-in user (`signed_out`, 401, otherwise) and update the stored user. Errors:
+`field_not_editable`, `missing_field`, `invalid_field` (400) and `field_taken` (409).
 
 ## Server quick start (your backend — verify tokens, manage users)
 

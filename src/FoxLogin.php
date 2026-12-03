@@ -17,6 +17,10 @@ use GuzzleHttp\ClientInterface;
  * $fox->verifySignUp(['email' => $email, 'code' => $code]);
  * $token = $fox->getToken(); // send to your backend as Bearer
  * ```
+ *
+ * Users are stored in their country's region; every call goes to the right region host on its
+ * own (sign-up to the country's region, sign-in and codes to the address's region, session calls
+ * to the user's region).
  */
 final class FoxLogin
 {
@@ -39,8 +43,20 @@ final class FoxLogin
     private JsonClient $http;
     private string $storageKey;
 
-    /** @var array{user: User, refresh_token: string, access_token: string, expires_at: int}|null */
+    /**
+     * `host` is the host of the user's region: refresh, sign-out and profile calls go there.
+     *
+     * @var array{host: ?string, user: User, refresh_token: string, access_token: string, expires_at: int}|null
+     */
     private ?array $session = null;
+
+    /** @var array<string, string> Region (upper case) -> host, from the `regionHosts` option. */
+    private array $hostOverrides = [];
+    private ?AppConfig $config = null;
+    /** @var array<string, string> Email (lower case) -> host of its region (from sign-up or locate). */
+    private array $emailHosts = [];
+    /** @var array<string, string> MFA token -> host that issued it. */
+    private array $mfaHosts = [];
 
     /** Reentrancy guard: PHP has no real concurrency within one process, but calling getToken()
      *  from inside a change listener while a refresh is already running must not start a second
@@ -55,9 +71,12 @@ final class FoxLogin
      * @param array{
      *   publishableKey: string,
      *   baseUrl?: string,
+     *   regionHosts?: array<string, string>,
      *   storage?: SessionStorage,
      *   httpClient?: ClientInterface
-     * } $options
+     * } $options `baseUrl` overrides the entry region host and `regionHosts` the host of each
+     *   region, e.g. `['EU' => 'http://localhost:8081', 'TR' => 'http://localhost:8082']`
+     *   (tests, self-hosting).
      */
     public function __construct(array $options)
     {
@@ -71,6 +90,9 @@ final class FoxLogin
         $this->storage = $options['storage'] ?? new MemoryStorage();
         $this->http = new JsonClient($options['httpClient'] ?? new Client());
         $this->storageKey = 'foxlogin:' . substr($this->key, 0, 24);
+        foreach ($options['regionHosts'] ?? [] as $region => $host) {
+            $this->hostOverrides[strtoupper((string) $region)] = rtrim((string) $host, '/');
+        }
 
         $this->load();
     }
@@ -87,6 +109,7 @@ final class FoxLogin
             return;
         }
         $this->session = [
+            'host' => isset($decoded['host']) && is_string($decoded['host']) ? $decoded['host'] : null,
             'user' => User::fromArray($decoded['user']),
             'refresh_token' => (string) $decoded['refresh_token'],
             'access_token' => (string) $decoded['access_token'],
@@ -98,31 +121,122 @@ final class FoxLogin
      * @param array<string, mixed> $body
      * @return array<string, mixed>|null
      */
-    private function post(string $path, array $body): ?array
+    private function post(string $path, array $body, ?string $host = null): ?array
     {
         return $this->http->request(
             'POST',
-            $this->baseUrl . $path,
+            ($host ?? $this->baseUrl) . $path,
             ['X-Fox-Publishable-Key' => $this->key],
             $body
         );
     }
 
-    private function save(User $user, TokenPair $tokens): void
+    /** Host of a region: an override, the application's map, or `https://<region>.auth.foxlogin.app`. */
+    private function hostOf(string $region): string
+    {
+        $r = strtoupper($region);
+        if (isset($this->hostOverrides[$r])) {
+            return $this->hostOverrides[$r];
+        }
+        $config = $this->appConfigOrNull();
+        $host = $config?->regions['hosts'][$r] ?? null;
+        return is_string($host) && $host !== '' ? rtrim($host, '/') : 'https://' . strtolower($r) . '.auth.foxlogin.app';
+    }
+
+    private function appConfigOrNull(): ?AppConfig
+    {
+        try {
+            return $this->getAppConfig();
+        } catch (FoxLoginError $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Which region a country's users are stored in, from the application's map (Türkiye -> `TR`,
+     * every other country -> `EU` when the map can't be read).
+     *
+     * ```php
+     * $fox->regionForCountry('tr'); // 'TR'
+     * $fox->regionForCountry('DE'); // 'EU'
+     * ```
+     */
+    public function regionForCountry(string $country): string
+    {
+        $c = strtoupper(trim($country));
+        $regions = $this->appConfigOrNull()?->regions;
+        if ($regions !== null) {
+            $region = $regions['countries'][$c] ?? $regions['default'] ?? null;
+            if (is_string($region) && $region !== '') {
+                return strtoupper($region);
+            }
+        }
+        return $c === 'TR' ? 'TR' : 'EU';
+    }
+
+    /**
+     * The region host where this address signs in (asks Fox Login once per address and caches
+     * it). Fox Login answers without telling whether the address has an account.
+     */
+    private function hostForEmail(string $email): string
+    {
+        $k = strtolower(trim($email));
+        if (isset($this->emailHosts[$k])) {
+            return $this->emailHosts[$k];
+        }
+        try {
+            $r = $this->post('/v1/client/locate', ['email' => $email]) ?? [];
+        } catch (FoxLoginError $e) {
+            if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
+                throw $e;
+            }
+            return $this->baseUrl; // older servers: single region
+        }
+        $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
+        $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
+        if ($host === '') {
+            return $this->baseUrl;
+        }
+        $this->emailHosts[$k] = $host;
+        return $host;
+    }
+
+    /** Host of the signed-in user's region (the entry host when signed out). */
+    private function sessionHost(): string
+    {
+        $session = $this->session;
+        if ($session === null) {
+            return $this->baseUrl;
+        }
+        return $session['host'] ?? $this->hostOf($session['user']->region);
+    }
+
+    private function save(User $user, TokenPair $tokens, ?string $host = null): void
     {
         $this->session = [
+            'host' => $host ?? ($this->session['host'] ?? null),
             'user' => $user,
             'refresh_token' => $tokens->refreshToken,
             'access_token' => $tokens->accessToken,
             'expires_at' => (int) (microtime(true) * 1000) + $tokens->expiresIn * 1000,
         ];
-        $this->storage->set($this->storageKey, json_encode([
-            'user' => $user->toArray(),
-            'refresh_token' => $tokens->refreshToken,
-            'access_token' => $tokens->accessToken,
-            'expires_at' => $this->session['expires_at'],
-        ], JSON_THROW_ON_ERROR));
+        $this->persist();
         $this->emit();
+    }
+
+    private function persist(): void
+    {
+        $session = $this->session;
+        if ($session === null) {
+            return;
+        }
+        $this->storage->set($this->storageKey, json_encode([
+            'host' => $session['host'],
+            'user' => $session['user']->toArray(),
+            'refresh_token' => $session['refresh_token'],
+            'access_token' => $session['access_token'],
+            'expires_at' => $session['expires_at'],
+        ], JSON_THROW_ON_ERROR));
     }
 
     private function clear(): void
@@ -159,7 +273,7 @@ final class FoxLogin
     }
 
     /**
-     * Called on sign-in, refresh and sign-out. Returns an unsubscribe closure.
+     * Called on sign-in, refresh, profile changes and sign-out. Returns an unsubscribe closure.
      *
      * @param callable(array): void $listener
      */
@@ -174,30 +288,86 @@ final class FoxLogin
 
     /**
      * The application's public configuration: name, region, which sign-in methods are on, the
-     * providers and the user fields the sign-up form should show (off / optional / required).
+     * providers, the user fields the sign-up form should show (off / optional / required) and
+     * the regions. Fetched once per instance; a failed fetch is not cached.
      */
     public function getAppConfig(): AppConfig
     {
-        $data = $this->http->request(
-            'GET',
-            $this->baseUrl . '/v1/client/app',
-            ['X-Fox-Publishable-Key' => $this->key]
-        ) ?? [];
-        return AppConfig::fromArray($data);
+        if ($this->config === null) {
+            $data = $this->http->request(
+                'GET',
+                $this->baseUrl . '/v1/client/app',
+                ['X-Fox-Publishable-Key' => $this->key]
+            ) ?? [];
+            $this->config = AppConfig::fromArray($data);
+        }
+        return $this->config;
+    }
+
+    /**
+     * Is this username or phone number valid and still free in the application (all regions)?
+     * Use it while the user types in a sign-up or profile form. Email addresses can't be checked
+     * (that would reveal which addresses have accounts). `value` comes back normalised.
+     *
+     * ```php
+     * $fox->checkAvailability(['field' => 'username', 'value' => 'ece']);
+     * // ['field' => 'username', 'value' => 'ece', 'available' => true]
+     * ```
+     *
+     * @param array{field: 'username'|'phone', value: string} $input
+     * @return array{field: string, value: string, available: bool}
+     */
+    public function checkAvailability(array $input): array
+    {
+        /** @var array{field: string, value: string, available: bool} $result */
+        $result = $this->post('/v1/client/check', ['field' => $input['field'], 'value' => $input['value']]) ?? [];
+        return $result;
     }
 
     /**
      * Always resolves to `['status' => 'verification_sent']`, also when the address already has
      * an account. `profile` holds the values of the application's user fields (see
-     * `getAppConfig()`).
+     * `getAppConfig()`). The sign-up goes to the region of `country`. A malformed email
+     * (`invalid_email`) or profile phone (`invalid_field`, see `Validate::normalizePhone()`) is
+     * rejected before anything is sent, with status 0 and `getDetails()['field']`.
      *
      * @param array{email: string, password: string, country: string, name?: string, profile?: array<string, mixed>} $input
      * @return array{status: string}
      */
     public function signUp(array $input): array
     {
+        if (!Validate::isValidEmail((string) ($input['email'] ?? ''))) {
+            throw new FoxLoginError(0, 'invalid_email', 'Enter a valid email address.', false, null, null, ['field' => 'email']);
+        }
+        $phone = $input['profile']['phone'] ?? null;
+        if (is_string($phone) && trim($phone) !== '' && Validate::normalizePhone($phone) === null) {
+            throw new FoxLoginError(
+                0,
+                'invalid_field',
+                'phone: an international number such as +905321234567.',
+                false,
+                null,
+                null,
+                ['field' => 'phone']
+            );
+        }
+
+        // The user is stored in their country's region: send the sign-up to that region's host.
+        $host = $this->hostOf($this->regionForCountry((string) $input['country']));
+        try {
+            $result = $this->post('/v1/client/sign_up', $input, $host);
+        } catch (FoxLoginError $e) {
+            $wrongHost = $e->getDetails()['host'] ?? null;
+            if ($e->getErrorCode() !== 'wrong_region' || !is_string($wrongHost)) {
+                throw $e;
+            }
+            $region = strtoupper((string) ($e->getDetails()['region'] ?? ''));
+            $host = $this->hostOverrides[$region] ?? rtrim($wrongHost, '/');
+            $result = $this->post('/v1/client/sign_up', $input, $host);
+        }
+        $this->emailHosts[strtolower(trim((string) $input['email']))] = $host;
         /** @var array{status: string} $result */
-        $result = $this->post('/v1/client/sign_up', $input) ?? [];
+        $result = is_array($result) && isset($result['status']) ? $result : ['status' => 'verification_sent'];
         return $result;
     }
 
@@ -208,14 +378,19 @@ final class FoxLogin
      * @param array<string, mixed> $body
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    private function completeSignIn(string $path, array $body): array
+    private function completeSignIn(string $path, array $body, ?string $host = null): array
     {
-        $data = $this->post($path, $body) ?? [];
+        $host ??= $this->baseUrl;
+        $data = $this->post($path, $body, $host) ?? [];
         if (($data['status'] ?? null) === 'mfa_required') {
-            return ['status' => 'mfa_required', 'mfaToken' => (string) $data['mfa_token']];
+            $mfaToken = (string) $data['mfa_token'];
+            $this->mfaHosts[$mfaToken] = $host;
+            return ['status' => 'mfa_required', 'mfaToken' => $mfaToken];
         }
         $session = Session::fromArray($data);
-        $this->save($session->user, $session->tokens);
+        // The session belongs to the user's region (a Google sign-up may be created elsewhere).
+        $sessionHost = $session->user->region !== '' ? $this->hostOf($session->user->region) : $host;
+        $this->save($session->user, $session->tokens, $sessionHost);
         return ['status' => 'signed_in', 'user' => $session->user];
     }
 
@@ -225,7 +400,7 @@ final class FoxLogin
      */
     public function verifySignUp(array $input): array
     {
-        return $this->completeSignIn('/v1/client/sign_up/verify', $input);
+        return $this->completeSignIn('/v1/client/sign_up/verify', $input, $this->hostForEmail($input['email']));
     }
 
     /**
@@ -234,7 +409,7 @@ final class FoxLogin
      */
     public function signIn(array $input): array
     {
-        return $this->completeSignIn('/v1/client/sign_in', $input);
+        return $this->completeSignIn('/v1/client/sign_in', $input, $this->hostForEmail($input['email']));
     }
 
     /**
@@ -245,12 +420,15 @@ final class FoxLogin
      */
     public function verifyMfa(array $input): User
     {
+        // Verified at the region that issued the MFA token.
+        $host = $this->mfaHosts[$input['mfaToken']] ?? $this->baseUrl;
         $data = $this->post('/v1/client/sign_in/mfa', [
             'mfa_token' => $input['mfaToken'],
             'code' => $input['code'],
-        ]) ?? [];
+        ], $host) ?? [];
+        unset($this->mfaHosts[$input['mfaToken']]);
         $session = Session::fromArray($data);
-        $this->save($session->user, $session->tokens);
+        $this->save($session->user, $session->tokens, $host);
         return $session->user;
     }
 
@@ -263,7 +441,7 @@ final class FoxLogin
     public function sendSignInCode(array $input): array
     {
         /** @var array{status: string} $result */
-        $result = $this->post('/v1/client/sign_in/email_code', $input) ?? [];
+        $result = $this->post('/v1/client/sign_in/email_code', $input, $this->hostForEmail($input['email'])) ?? [];
         return $result;
     }
 
@@ -275,7 +453,7 @@ final class FoxLogin
      */
     public function signInWithCode(array $input): array
     {
-        return $this->completeSignIn('/v1/client/sign_in/email_code/verify', $input);
+        return $this->completeSignIn('/v1/client/sign_in/email_code/verify', $input, $this->hostForEmail($input['email']));
     }
 
     /**
@@ -287,7 +465,7 @@ final class FoxLogin
     public function startPasswordReset(array $input): array
     {
         /** @var array{status: string} $result */
-        $result = $this->post('/v1/client/password_reset', $input) ?? [];
+        $result = $this->post('/v1/client/password_reset', $input, $this->hostForEmail($input['email'])) ?? [];
         return $result;
     }
 
@@ -299,7 +477,7 @@ final class FoxLogin
      */
     public function confirmPasswordReset(array $input): array
     {
-        return $this->completeSignIn('/v1/client/password_reset/confirm', $input);
+        return $this->completeSignIn('/v1/client/password_reset/confirm', $input, $this->hostForEmail($input['email']));
     }
 
     /**
@@ -328,11 +506,19 @@ final class FoxLogin
      * `fox_status=country_required` and `fox_ticket` instead, ask the user's country and call
      * `completeGoogleSignUp()`; `fox_error` means the sign-in did not finish.
      *
+     * Pass the `fox_region` query parameter as `$region`: the code was issued by the user's region,
+     * which may not be the entry one.
+     *
+     * ```php
+     * $fox->exchangeGoogleCode($_GET['fox_code'], $_GET['fox_region'] ?? null);
+     * ```
+     *
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
      */
-    public function exchangeGoogleCode(string $code): array
+    public function exchangeGoogleCode(string $code, ?string $region = null): array
     {
-        return $this->completeSignIn('/v1/client/oauth/token', ['code' => $code]);
+        $host = $region !== null && $region !== '' ? $this->hostOf($region) : $this->baseUrl;
+        return $this->completeSignIn('/v1/client/oauth/token', ['code' => $code], $host);
     }
 
     /**
@@ -389,7 +575,7 @@ final class FoxLogin
             return null;
         }
         try {
-            $data = $this->post('/v1/client/token', ['refresh_token' => $session['refresh_token']]) ?? [];
+            $data = $this->post('/v1/client/token', ['refresh_token' => $session['refresh_token']], $this->sessionHost()) ?? [];
             $tokens = TokenPair::fromArray($data);
             $this->save($session['user'], $tokens);
             return $tokens->accessToken;
@@ -402,14 +588,72 @@ final class FoxLogin
         }
     }
 
+    /**
+     * The signed-in user, fresh from the server, with their profile. Updates the stored user.
+     * Throws `signed_out` (401) when nobody is signed in.
+     */
+    public function getProfile(): User
+    {
+        return $this->profileRequest('GET', null);
+    }
+
+    /**
+     * The signed-in user changes their own details: `name` and the application's user fields
+     * marked "user can edit". `null` (or `''`) removes a value unless the field is required.
+     * Errors: `field_not_editable`, `missing_field`, `invalid_field` (400), `field_taken` (409);
+     * `getDetails()['field']` names the field. Updates the stored user.
+     *
+     * ```php
+     * $fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]);
+     * ```
+     *
+     * @param array{name?: string|null, profile?: array<string, mixed>} $input
+     */
+    public function updateProfile(array $input): User
+    {
+        $body = [];
+        if (array_key_exists('name', $input)) {
+            $body['name'] = $input['name'];
+        }
+        if (array_key_exists('profile', $input)) {
+            $body['profile'] = $input['profile'];
+        }
+        return $this->profileRequest('PATCH', $body);
+    }
+
+    /**
+     * @param array<string, mixed>|null $body
+     */
+    private function profileRequest(string $method, ?array $body): User
+    {
+        $token = $this->getToken();
+        if ($token === null) {
+            throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
+        }
+        $data = $this->http->request(
+            $method,
+            $this->sessionHost() . '/v1/client/profile',
+            ['Authorization' => 'Bearer ' . $token],
+            $body
+        ) ?? [];
+        $user = User::fromArray($data);
+        if ($this->session !== null) {
+            $this->session['user'] = $user;
+            $this->persist();
+            $this->emit();
+        }
+        return $user;
+    }
+
     /** Ends the session on the server and locally. */
     public function signOut(): void
     {
         $session = $this->session;
+        $host = $this->sessionHost();
         $this->clear();
         if ($session !== null) {
             try {
-                $this->post('/v1/client/sign_out', ['refresh_token' => $session['refresh_token']]);
+                $this->post('/v1/client/sign_out', ['refresh_token' => $session['refresh_token']], $host);
             } catch (FoxLoginError $e) {
                 // Already signed out locally; the server session expires on its own.
             }
