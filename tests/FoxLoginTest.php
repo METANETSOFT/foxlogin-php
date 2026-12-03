@@ -157,4 +157,63 @@ final class FoxLoginTest extends TestCase
         $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'baseUrl' => 'https://custom.example']);
         self::assertSame('https://custom.example', $fox->baseUrl);
     }
+
+    public function testGoogleStartUrlCodeExchangeCountryStepAndAppConfig(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, array_merge(['user' => Fixtures::user()], Fixtures::pair(7)));
+        $http->queue(200, array_merge(['user' => array_merge(Fixtures::user(), ['country' => 'TR', 'profile' => ['username' => 'ayse']])], Fixtures::pair(8)));
+        $http->queue(200, [
+            'id' => 'app_1', 'name' => 'A', 'region' => 'EU',
+            'sign_in' => ['password' => true, 'email_code' => false],
+            'providers' => ['google' => ['enabled' => true]],
+            'user_fields' => ['fields' => ['username' => ['mode' => 'required', 'editable' => true]], 'custom' => []],
+            'country_restriction' => ['mode' => 'all', 'countries' => []],
+        ]);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        $url = $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb', 'state' => 's1', 'country' => 'TR']);
+        $parts = parse_url($url);
+        self::assertSame('https://eu.auth.foxlogin.app/v1/oauth/google/start', $parts['scheme'] . '://' . $parts['host'] . $parts['path']);
+        parse_str($parts['query'], $query);
+        self::assertSame(['publishable_key' => 'pk_live_eu_x', 'redirect_uri' => 'https://a.example/cb', 'state' => 's1', 'country' => 'TR'], $query);
+        self::assertStringNotContainsString('state=', $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb']));
+
+        self::assertSame('signed_in', $fox->exchangeGoogleCode('fx1')['status']);
+        self::assertSame('/v1/client/oauth/token', $http->lastRequest()->getUri()->getPath());
+        self::assertSame(['code' => 'fx1'], $http->lastRequestBody());
+        self::assertSame('at7', $fox->getToken());
+
+        $result = $fox->completeGoogleSignUp(['ticket' => 'fxc_1', 'country' => 'TR']);
+        self::assertSame('TR', $result['user']->country);
+        self::assertSame(['username' => 'ayse'], $result['user']->profile);
+        self::assertSame(['ticket' => 'fxc_1', 'country' => 'TR'], $http->lastRequestBody());
+
+        $app = $fox->getAppConfig();
+        self::assertSame('GET', $http->lastRequest()->getMethod());
+        self::assertSame('pk_live_eu_x', $http->lastRequest()->getHeaderLine('X-Fox-Publishable-Key'));
+        self::assertFalse($app->signIn['email_code']);
+        self::assertSame('required', $app->fieldMode('username'));
+        self::assertSame('off', $app->fieldMode('phone'));
+    }
+
+    public function testSignUpSendsProfileAndFieldErrorsExposeDetails(): void
+    {
+        $http = new MockHttp();
+        $http->queue(202, ['status' => 'verification_sent']);
+        $http->queue(409, ['error' => ['code' => 'field_taken', 'message' => 'Taken', 'details' => ['field' => 'username']]]);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        $fox->signUp(['email' => 'a@b.com', 'password' => 'pw', 'country' => 'TR', 'profile' => ['username' => 'ayse', 'plan' => 'pro']]);
+        self::assertSame(['username' => 'ayse', 'plan' => 'pro'], $http->lastRequestBody()['profile']);
+
+        try {
+            $fox->signUp(['email' => 'b@b.com', 'password' => 'pw', 'country' => 'TR', 'profile' => ['username' => 'taken']]);
+            self::fail('expected FoxLoginError');
+        } catch (FoxLoginError $e) {
+            self::assertSame(409, $e->getStatus());
+            self::assertSame('field_taken', $e->getErrorCode());
+            self::assertSame('username', $e->getDetails()['field']);
+        }
+    }
 }

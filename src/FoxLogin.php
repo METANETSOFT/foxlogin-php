@@ -173,10 +173,25 @@ final class FoxLogin
     }
 
     /**
+     * The application's public configuration: name, region, which sign-in methods are on, the
+     * providers and the user fields the sign-up form should show (off / optional / required).
+     */
+    public function getAppConfig(): AppConfig
+    {
+        $data = $this->http->request(
+            'GET',
+            $this->baseUrl . '/v1/client/app',
+            ['X-Fox-Publishable-Key' => $this->key]
+        ) ?? [];
+        return AppConfig::fromArray($data);
+    }
+
+    /**
      * Always resolves to `['status' => 'verification_sent']`, also when the address already has
-     * an account.
+     * an account. `profile` holds the values of the application's user fields (see
+     * `getAppConfig()`).
      *
-     * @param array{email: string, password: string, country: string, name?: string} $input
+     * @param array{email: string, password: string, country: string, name?: string, profile?: array<string, mixed>} $input
      * @return array{status: string}
      */
     public function signUp(array $input): array
@@ -285,6 +300,53 @@ final class FoxLogin
     public function confirmPasswordReset(array $input): array
     {
         return $this->completeSignIn('/v1/client/password_reset/confirm', $input);
+    }
+
+    /**
+     * The URL that starts Google sign-in; redirect the browser to it. `redirectUri` must be one of
+     * the application's redirect URLs. Fox Login picks the Google app itself (its own, or the
+     * application's own when set up in the dashboard), so the URL is the same in both modes.
+     * Keep `state` in the user's session and compare it on return.
+     *
+     * @param array{redirectUri: string, state?: string, country?: string} $input
+     */
+    public function googleSignInUrl(array $input): string
+    {
+        $query = ['publishable_key' => $this->key, 'redirect_uri' => $input['redirectUri']];
+        if (($input['state'] ?? '') !== '') {
+            $query['state'] = $input['state'];
+        }
+        if (($input['country'] ?? '') !== '') {
+            $query['country'] = $input['country'];
+        }
+        return $this->baseUrl . '/v1/oauth/google/start?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /**
+     * On the redirect URI: exchanges the `fox_code` query parameter for a session; returns
+     * `signed_in` or `mfa_required` like `signIn()`. When the return carries
+     * `fox_status=country_required` and `fox_ticket` instead, ask the user's country and call
+     * `completeGoogleSignUp()`; `fox_error` means the sign-in did not finish.
+     *
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     */
+    public function exchangeGoogleCode(string $code): array
+    {
+        return $this->completeSignIn('/v1/client/oauth/token', ['code' => $code]);
+    }
+
+    /**
+     * New Google user: creates the account in the chosen country and signs in.
+     *
+     * @param array{ticket: string, country: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     */
+    public function completeGoogleSignUp(array $input): array
+    {
+        return $this->completeSignIn('/v1/client/oauth/complete', [
+            'ticket' => $input['ticket'],
+            'country' => $input['country'],
+        ]);
     }
 
     /**

@@ -17,7 +17,13 @@ final class User
         /** @var array<string, string> */
         public readonly array $labels,
         public readonly string $createdAt,
-        public readonly ?string $lastSignInAt
+        public readonly ?string $lastSignInAt,
+        /**
+         * Values of the application's user fields (username, phone, custom fields…).
+         *
+         * @var array<string, mixed>|null
+         */
+        public readonly ?array $profile = null
     ) {
     }
 
@@ -36,7 +42,8 @@ final class User
             (string) $data['status'],
             is_array($data['labels'] ?? null) ? $data['labels'] : [],
             (string) $data['created_at'],
-            isset($data['last_sign_in_at']) ? (string) $data['last_sign_in_at'] : null
+            isset($data['last_sign_in_at']) ? (string) $data['last_sign_in_at'] : null,
+            is_array($data['profile'] ?? null) ? $data['profile'] : null
         );
     }
 
@@ -45,7 +52,7 @@ final class User
      */
     public function toArray(): array
     {
-        return [
+        $out = [
             'id' => $this->id,
             'region' => $this->region,
             'email' => $this->email,
@@ -57,5 +64,9 @@ final class User
             'created_at' => $this->createdAt,
             'last_sign_in_at' => $this->lastSignInAt,
         ];
+        if ($this->profile !== null) {
+            $out['profile'] = $this->profile;
+        }
+        return $out;
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — 2026-12-03
+
+- Google sign-in: `googleSignInUrl(['redirectUri' => …, 'state' => …, 'country' => …])`,
+  `exchangeGoogleCode($code)` (the `fox_code` on the redirect URI; returns `signed_in` or
+  `mfa_required`) and `completeGoogleSignUp(['ticket' => …, 'country' => …])` for a new user
+  whose country is needed. Works the same with Fox Login's Google app and with an application's
+  own Google app.
+- `getAppConfig()` returns an `AppConfig` with the application's sign-in methods, providers and
+  user fields (`fieldMode($key)`); `signUp` takes `profile` with the values of those fields.
+  `User::$profile` holds them.
+- New error codes `method_disabled`, `missing_field`, `invalid_field` and `field_taken` arrive
+  as `FoxLoginError`; `getDetails()['field']` names the field.
+
 ## 0.3.1 — 2026-12-02
 
 - `FoxLoginAdmin` accepts per-application secret keys (`sk_live_…`) as well as organization API

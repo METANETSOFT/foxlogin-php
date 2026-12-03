@@ -71,6 +71,44 @@ $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...', 'storage' => new PhpS
 Implement `FoxLogin\SessionStorage` yourself to store it anywhere else (Redis, an encrypted
 cookie, ...).
 
+### Sign in with Google
+
+```php
+// Sign-in page: redirect the browser (the redirect URI must be listed under Redirect URLs).
+$_SESSION['fox_state'] = bin2hex(random_bytes(16));
+header('Location: ' . $fox->googleSignInUrl([
+    'redirectUri' => 'https://your.app/auth/callback',
+    'state' => $_SESSION['fox_state'],
+]));
+
+// https://your.app/auth/callback — compare $_GET['state'] with $_SESSION['fox_state'] first, then:
+if (isset($_GET['fox_code'])) {
+    $result = $fox->exchangeGoogleCode($_GET['fox_code']);          // signed_in or mfa_required
+} elseif (($_GET['fox_status'] ?? '') === 'country_required') {
+    $result = $fox->completeGoogleSignUp(['ticket' => $_GET['fox_ticket'], 'country' => 'TR']); // ask the user
+} elseif (isset($_GET['fox_error'])) {
+    // e.g. "access_denied"
+}
+```
+
+Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
+the same in both cases.
+
+### Sign-up fields
+
+```php
+$app = $fox->getAppConfig();   // sign-in methods, providers and user fields of the application
+// $app->fieldMode('username') === 'required' -> show a required username input
+$fox->signUp([
+    'email' => $email, 'password' => $password, 'country' => 'TR',
+    'profile' => ['username' => 'ayse', 'plan' => 'pro'],
+]);
+```
+
+A missing or invalid field throws `FoxLoginError` with code `missing_field` / `invalid_field`
+(400) or `field_taken` (409); `$e->getDetails()['field']` names the field. A sign-in method that
+is off answers `method_disabled` (403). `User::$profile` holds the field values.
+
 ## Server quick start (your backend — verify tokens, manage users)
 
 ```php
