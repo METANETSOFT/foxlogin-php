@@ -1,5 +1,7 @@
 # FoxLogin for PHP
 
+[![Packagist](https://img.shields.io/packagist/v/metanetsoft/foxlogin)](https://packagist.org/packages/metanetsoft/foxlogin)
+
 Official PHP SDK for [Fox Login](https://foxlogin.app): browser/app client (sign-up, sign-in,
 sessions) and server-side token verification + management API.
 

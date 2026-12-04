@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 — 2026-12-04
+
+- Published on Packagist (`composer require metanetsoft/foxlogin`); versions come from git tags, so
+  `composer.json` no longer carries a `version` field.
+
 ## 0.9.0 — 2026-12-04
 
 Brings the PHP SDK up to the JavaScript SDK 0.7.0–0.9.0.
