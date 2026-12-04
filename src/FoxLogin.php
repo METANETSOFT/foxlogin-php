@@ -201,6 +201,30 @@ final class FoxLogin
         return $host;
     }
 
+    /** The region host of the user with this phone number (SMS sign-in); cached like emails. */
+    private function hostForPhone(string $phone): string
+    {
+        $k = 'phone:' . (Validate::normalizePhone($phone) ?? trim($phone));
+        if (isset($this->emailHosts[$k])) {
+            return $this->emailHosts[$k];
+        }
+        try {
+            $r = $this->post('/v1/client/locate', ['phone' => $phone]) ?? [];
+        } catch (FoxLoginError $e) {
+            if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
+                throw $e;
+            }
+            return $this->baseUrl; // older servers: single region
+        }
+        $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
+        $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
+        if ($host === '') {
+            return $this->baseUrl;
+        }
+        $this->emailHosts[$k] = $host;
+        return $host;
+    }
+
     /** Host of the signed-in user's region (the entry host when signed out). */
     private function sessionHost(): string
     {
@@ -305,6 +329,33 @@ final class FoxLogin
     }
 
     /**
+     * The visitor's IP country and whether the application lets them sign up / sign in from
+     * there (dashboard: Login settings › General › only listed countries + IP check). Use it to
+     * explain before the form; the server enforces it anyway (`ip_country_not_allowed`, 403).
+     * `country` is null when unknown. On a server, the IP is the one your backend calls from.
+     *
+     * ```php
+     * $fox->checkIp(); // ['country' => 'US', 'signUpAllowed' => false, 'signInAllowed' => true, 'ipCheck' => true]
+     * ```
+     *
+     * @return array{country: ?string, signUpAllowed: bool, signInAllowed: bool, ipCheck: bool}
+     */
+    public function checkIp(): array
+    {
+        $r = $this->http->request(
+            'GET',
+            $this->baseUrl . '/v1/client/ip',
+            ['X-Fox-Publishable-Key' => $this->key]
+        ) ?? [];
+        return [
+            'country' => is_string($r['country'] ?? null) ? $r['country'] : null,
+            'signUpAllowed' => (bool) ($r['sign_up_allowed'] ?? false),
+            'signInAllowed' => (bool) ($r['sign_in_allowed'] ?? false),
+            'ipCheck' => (bool) ($r['ip_check'] ?? false),
+        ];
+    }
+
+    /**
      * Is this username or phone number valid and still free in the application (all regions)?
      * Use it while the user types in a sign-up or profile form. Email addresses can't be checked
      * (that would reveal which addresses have accounts). `value` comes back normalised.
@@ -341,15 +392,7 @@ final class FoxLogin
         }
         $phone = $input['profile']['phone'] ?? null;
         if (is_string($phone) && trim($phone) !== '' && Validate::normalizePhone($phone) === null) {
-            throw new FoxLoginError(
-                0,
-                'invalid_field',
-                'phone: an international number such as +905321234567.',
-                false,
-                null,
-                null,
-                ['field' => 'phone']
-            );
+            throw self::invalidPhone();
         }
 
         // The user is stored in their country's region: send the sign-up to that region's host.
@@ -373,19 +416,23 @@ final class FoxLogin
 
     /**
      * Posts a sign-in-shaped request and returns either the signed-in user (stored) or a
-     * second-factor challenge (nothing stored).
+     * second-factor step (nothing stored): `mfa_required` (ask for the code, then `verifyMfa()`)
+     * or `mfa_setup_required` (the application requires 2FA and the user has none yet: show
+     * `setupTotp(['mfaToken' => ...])`, then `enableTotp(['code' => ..., 'mfaToken' => ...])`
+     * signs in).
      *
      * @param array<string, mixed> $body
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     private function completeSignIn(string $path, array $body, ?string $host = null): array
     {
         $host ??= $this->baseUrl;
         $data = $this->post($path, $body, $host) ?? [];
-        if (($data['status'] ?? null) === 'mfa_required') {
+        $status = $data['status'] ?? null;
+        if ($status === 'mfa_required' || $status === 'mfa_setup_required') {
             $mfaToken = (string) $data['mfa_token'];
             $this->mfaHosts[$mfaToken] = $host;
-            return ['status' => 'mfa_required', 'mfaToken' => $mfaToken];
+            return ['status' => $status, 'mfaToken' => $mfaToken];
         }
         $session = Session::fromArray($data);
         // The session belongs to the user's region (a Google sign-up may be created elsewhere).
@@ -396,7 +443,7 @@ final class FoxLogin
 
     /**
      * @param array{email: string, code: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function verifySignUp(array $input): array
     {
@@ -405,7 +452,7 @@ final class FoxLogin
 
     /**
      * @param array{email: string, password: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function signIn(array $input): array
     {
@@ -433,6 +480,127 @@ final class FoxLogin
     }
 
     /**
+     * Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code.
+     * For the signed-in user, or with `mfaToken` from `mfa_setup_required` during a sign-in in an
+     * application that requires 2FA. Not active until `enableTotp()`.
+     *
+     * @param array{mfaToken?: string} $input
+     * @return array{secret: string, otpauthUrl: string}
+     */
+    public function setupTotp(array $input = []): array
+    {
+        $r = $this->mfaCall('/v1/client/mfa/totp/setup', [], $input['mfaToken'] ?? null) ?? [];
+        return ['secret' => (string) ($r['secret'] ?? ''), 'otpauthUrl' => (string) ($r['otpauth_url'] ?? '')];
+    }
+
+    /**
+     * Turns 2FA on with the first code from the authenticator app. Returns the one-time recovery
+     * codes (empty when the application turned them off) — show them once. With `mfaToken` the
+     * waiting sign-in finishes too (the session is stored) and `user` is the signed-in user.
+     *
+     * @param array{code: string, mfaToken?: string} $input
+     * @return array{recoveryCodes: list<string>, user: ?User}
+     */
+    public function enableTotp(array $input): array
+    {
+        $mfaToken = $input['mfaToken'] ?? null;
+        $r = $this->mfaCall('/v1/client/mfa/totp/enable', ['code' => $input['code']], $mfaToken) ?? [];
+        $user = null;
+        if ($mfaToken !== null && $mfaToken !== '' && isset($r['user'], $r['access_token'])) {
+            $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+            unset($this->mfaHosts[$mfaToken]);
+            $session = Session::fromArray($r);
+            $this->save($session->user, $session->tokens, $host);
+            $user = $session->user;
+        }
+        $codes = is_array($r['recovery_codes'] ?? null) ? array_values(array_map('strval', $r['recovery_codes'])) : [];
+        return ['recoveryCodes' => $codes, 'user' => $user];
+    }
+
+    /**
+     * Turns 2FA off for the signed-in user; needs a current code (or a recovery code).
+     *
+     * @param array{code: string} $input
+     */
+    public function disableTotp(array $input): void
+    {
+        $this->mfaCall('/v1/client/mfa/totp/disable', ['code' => $input['code']]);
+    }
+
+    /**
+     * A 2FA call with the access token, or (during a sign-in) with the setup `mfaToken` at the
+     * host that issued it.
+     *
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>|null
+     */
+    private function mfaCall(string $path, array $body, ?string $mfaToken = null): ?array
+    {
+        if ($mfaToken !== null && $mfaToken !== '') {
+            return $this->post($path, array_merge($body, ['mfa_token' => $mfaToken]), $this->mfaHosts[$mfaToken] ?? $this->baseUrl);
+        }
+        $token = $this->getToken();
+        if ($token === null) {
+            throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
+        }
+        return $this->http->request(
+            'POST',
+            $this->sessionHost() . $path,
+            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $token],
+            $body
+        );
+    }
+
+    /**
+     * SMS sign-in, step 1: sends a 6-digit code to the user with this phone number (international
+     * format, e.g. `+905321234567`). Always resolves to `['status' => 'code_sent']`, also when no
+     * account has the number. Needs SMS sign-in turned on for the application. A malformed number
+     * is rejected before sending (`invalid_field`, status 0).
+     *
+     * @param array{phone: string} $input
+     * @return array{status: string}
+     */
+    public function sendSmsCode(array $input): array
+    {
+        $phone = Validate::normalizePhone((string) ($input['phone'] ?? ''));
+        if ($phone === null) {
+            throw self::invalidPhone();
+        }
+        /** @var array{status: string} $result */
+        $result = $this->post('/v1/client/sign_in/sms', ['phone' => $phone], $this->hostForPhone($phone)) ?? ['status' => 'code_sent'];
+        return $result;
+    }
+
+    /**
+     * SMS sign-in, step 2: the code from the SMS signs the user in (or asks for 2FA).
+     *
+     * @param array{phone: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     */
+    public function signInWithSms(array $input): array
+    {
+        $phone = Validate::normalizePhone($input['phone']) ?? $input['phone'];
+        return $this->completeSignIn(
+            '/v1/client/sign_in/sms/verify',
+            ['phone' => $phone, 'code' => $input['code']],
+            $this->hostForPhone($phone)
+        );
+    }
+
+    private static function invalidPhone(): FoxLoginError
+    {
+        return new FoxLoginError(
+            0,
+            'invalid_field',
+            'phone: an international number such as +905321234567.',
+            false,
+            null,
+            null,
+            ['field' => 'phone']
+        );
+    }
+
+    /**
      * Emails a sign-in code. Always resolves to `['status' => 'code_sent']`.
      *
      * @param array{email: string} $input
@@ -449,7 +617,7 @@ final class FoxLogin
      * Signs in with the emailed code (passwordless).
      *
      * @param array{email: string, code: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function signInWithCode(array $input): array
     {
@@ -473,7 +641,7 @@ final class FoxLogin
      * Sets the new password with the emailed code, ends all other sessions and signs in.
      *
      * @param array{email: string, code: string, password: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function confirmPasswordReset(array $input): array
     {
@@ -501,6 +669,52 @@ final class FoxLogin
     }
 
     /**
+     * Call on the redirect URI with its query parameters (`$_GET`). Returns `null` when they are
+     * not a Fox Login return; otherwise signs in (`signed_in` / `mfa_required` /
+     * `mfa_setup_required`, the code is exchanged at `fox_region`), or, for a new user, asks
+     * first: `country_required` (the country) or `profile_required` (the application's required
+     * fields in `fields`, plus the country when `country` is null). Then call
+     * `completeGoogleSignUp()`. Throws `FoxLoginError` with the code from `fox_error` when the
+     * sign-in did not finish, and `invalid_state` when `$expectedState` (the state you kept in
+     * the user's session) is given and does not match.
+     *
+     * ```php
+     * $r = $fox->handleRedirect($_GET, $_SESSION['fox_state'] ?? null);
+     * ```
+     *
+     * @param array<string, mixed> $query
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}|array{status: 'country_required', ticket: string}|array{status: 'profile_required', ticket: string, fields: list<string>, country: ?string}|null
+     */
+    public function handleRedirect(array $query, ?string $expectedState = null): ?array
+    {
+        $q = static fn (string $k): ?string => isset($query[$k]) && is_string($query[$k]) ? $query[$k] : null;
+        if ($q('fox_code') === null && $q('fox_status') === null && $q('fox_error') === null) {
+            return null;
+        }
+        if ($expectedState !== null && $expectedState !== '' && $q('state') !== $expectedState) {
+            throw new FoxLoginError(400, 'invalid_state', 'The sign-in did not start in this browser. Start again.');
+        }
+        $err = $q('fox_error');
+        if ($err !== null && $err !== '') {
+            throw new FoxLoginError(400, $err, "Google sign-in did not finish ({$err}).", $err !== 'access_denied');
+        }
+        $status = $q('fox_status');
+        if ($status === 'country_required') {
+            return ['status' => 'country_required', 'ticket' => $q('fox_ticket') ?? ''];
+        }
+        if ($status === 'profile_required') {
+            $country = $q('fox_country');
+            return [
+                'status' => 'profile_required',
+                'ticket' => $q('fox_ticket') ?? '',
+                'fields' => array_values(array_filter(explode(',', $q('fox_fields') ?? ''), static fn (string $f): bool => $f !== '')),
+                'country' => $country !== null && $country !== '' ? $country : null,
+            ];
+        }
+        return $this->exchangeGoogleCode($q('fox_code') ?? '', $q('fox_region'));
+    }
+
+    /**
      * On the redirect URI: exchanges the `fox_code` query parameter for a session; returns
      * `signed_in` or `mfa_required` like `signIn()`. When the return carries
      * `fox_status=country_required` and `fox_ticket` instead, ask the user's country and call
@@ -513,7 +727,7 @@ final class FoxLogin
      * $fox->exchangeGoogleCode($_GET['fox_code'], $_GET['fox_region'] ?? null);
      * ```
      *
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function exchangeGoogleCode(string $code, ?string $region = null): array
     {
@@ -522,17 +736,28 @@ final class FoxLogin
     }
 
     /**
-     * New Google user: creates the account in the chosen country and signs in.
+     * New Google user: creates the account and signs in. `country` is needed unless the redirect
+     * carried one; `profile` holds the required fields from `profile_required` (and optional
+     * ones). Field errors (`missing_field`, `invalid_field`, `field_taken`) can be fixed and sent
+     * again with the same ticket; a malformed profile phone is rejected before sending.
      *
-     * @param array{ticket: string, country: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required', mfaToken: string}
+     * @param array{ticket: string, country?: string, profile?: array<string, mixed>} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function completeGoogleSignUp(array $input): array
     {
-        return $this->completeSignIn('/v1/client/oauth/complete', [
-            'ticket' => $input['ticket'],
-            'country' => $input['country'],
-        ]);
+        $phone = $input['profile']['phone'] ?? null;
+        if (is_string($phone) && trim($phone) !== '' && Validate::normalizePhone($phone) === null) {
+            throw self::invalidPhone();
+        }
+        $body = ['ticket' => $input['ticket']];
+        if (isset($input['country']) && $input['country'] !== '') {
+            $body['country'] = $input['country'];
+        }
+        if (isset($input['profile'])) {
+            $body['profile'] = $input['profile'];
+        }
+        return $this->completeSignIn('/v1/client/oauth/complete', $body);
     }
 
     /**

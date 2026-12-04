@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 — 2026-12-04
+
+Brings the PHP SDK up to the JavaScript SDK 0.7.0–0.9.0.
+
+- Two-factor: `setupTotp()`, `enableTotp(['code' => ...])`, `disableTotp(['code' => ...])`.
+  Sign-in can return `mfa_setup_required` (application policy "required");
+  `setupTotp(['mfaToken' => ...])` and `enableTotp(['code' => ..., 'mfaToken' => ...])` then
+  finish the sign-in and store the session. `recoveryCodes` is empty when the application
+  turned them off.
+- Google: new `handleRedirect($_GET, $expectedState)` (checks the state, reports `fox_error`,
+  exchanges `fox_code` at `fox_region`) returns `country_required` or `profile_required` with
+  `fields` and `country`. `completeGoogleSignUp` takes `profile`, `country` is optional, and a
+  malformed profile phone is rejected before sending (`invalid_field`).
+- `checkIp()`: the visitor's IP country and whether the application allows sign-up and sign-in
+  from there. The server refuses with `ip_country_not_allowed` (403).
+- `sendSmsCode(['phone' => ...])` and `signInWithSms(['phone' => ..., 'code' => ...])`:
+  passwordless sign-in with an SMS code, sent to the region of the user with that phone number.
+
 ## 0.6.0 — 2026-12-04
 
 This release also brings the JavaScript SDK's 0.5.0 changes (there was no PHP 0.5.0).

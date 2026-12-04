@@ -108,19 +108,72 @@ header('Location: ' . $fox->googleSignInUrl([
     'state' => $_SESSION['fox_state'],
 ]));
 
-// https://your.app/auth/callback — compare $_GET['state'] with $_SESSION['fox_state'] first, then:
-if (isset($_GET['fox_code'])) {
-    // signed_in or mfa_required; fox_region names the region that issued the code
-    $result = $fox->exchangeGoogleCode($_GET['fox_code'], $_GET['fox_region'] ?? null);
-} elseif (($_GET['fox_status'] ?? '') === 'country_required') {
-    $result = $fox->completeGoogleSignUp(['ticket' => $_GET['fox_ticket'], 'country' => 'TR']); // ask the user
-} elseif (isset($_GET['fox_error'])) {
-    // e.g. "access_denied"
+// https://your.app/auth/callback — checks the state, then signs in or asks for more:
+$r = $fox->handleRedirect($_GET, $_SESSION['fox_state'] ?? null); // null: not a Fox Login return
+if ($r === null) {
+    // not a Fox Login return
+} elseif ($r['status'] === 'country_required') {
+    $fox->completeGoogleSignUp(['ticket' => $r['ticket'], 'country' => 'TR']); // ask the user first
+} elseif ($r['status'] === 'profile_required') {
+    // The application requires fields Google doesn't give ($r['fields'], e.g. ['username']).
+    // Ask for them (and the country when $r['country'] is null); fix errors and send again.
+    $fox->completeGoogleSignUp([
+        'ticket' => $r['ticket'],
+        'country' => $r['country'] ?? 'TR',
+        'profile' => ['username' => 'ada'],
+    ]);
+} elseif ($r['status'] === 'mfa_required') {
+    $fox->verifyMfa(['mfaToken' => $r['mfaToken'], 'code' => $code]);
 }
+// fox_error (e.g. "access_denied") throws FoxLoginError with that code.
+// exchangeGoogleCode($_GET['fox_code'], $_GET['fox_region'] ?? null) does the code step alone.
 ```
 
 Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
 the same in both cases.
+
+### Sign in with an SMS code
+
+```php
+// Dashboard › Login settings › SMS. Users need a phone number in their profile.
+$fox->sendSmsCode(['phone' => '+905321234567']); // invalid_field before sending when malformed
+$r = $fox->signInWithSms(['phone' => '+905321234567', 'code' => $code]); // like signIn()
+```
+
+The code is sent by the region of the user with that number (looked up once and cached).
+
+### Only some countries (IP check)
+
+```php
+// Dashboard › Login settings › General: "Only listed countries" + IP check (sign-up, sign-in).
+$ip = $fox->checkIp(); // ['country' => 'US', 'signUpAllowed' => false, 'signInAllowed' => true, 'ipCheck' => true]
+if (!$ip['signUpAllowed']) {
+    echo 'Sign-up is not available in your country.';
+}
+// The server refuses anyway with FoxLoginError code "ip_country_not_allowed" (403).
+```
+
+On a server the IP checked is the one your backend calls Fox Login from.
+
+### Two-factor authentication
+
+```php
+// The signed-in user turns 2FA on in their settings:
+$otpauthUrl = $fox->setupTotp()['otpauthUrl'];              // show as a QR code
+$recoveryCodes = $fox->enableTotp(['code' => $code])['recoveryCodes']; // show the codes once
+$fox->disableTotp(['code' => $code]);
+
+// Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA sets it
+// up during sign-in, before getting a session.
+$r = $fox->signIn(['email' => $email, 'password' => $password]);
+if ($r['status'] === 'mfa_setup_required') {
+    $otpauthUrl = $fox->setupTotp(['mfaToken' => $r['mfaToken']])['otpauthUrl'];
+    $done = $fox->enableTotp(['code' => $code, 'mfaToken' => $r['mfaToken']]); // signed in
+    // $done['user'], $done['recoveryCodes']
+}
+```
+
+`recoveryCodes` is empty when the application turned recovery codes off.
 
 ### Sign-up fields
 

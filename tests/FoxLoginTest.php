@@ -430,4 +430,174 @@ final class FoxLoginTest extends TestCase
         self::assertFalse(Validate::isValidUsername('ec'));
         self::assertFalse(Validate::isValidUsername('a@b'));
     }
+    public function testTwoFactorRequiredByTheApplicationSetupAndEnableWithTheMfaTokenFinishTheSignIn(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, ['status' => 'mfa_setup_required', 'mfa_token' => 'mfa_s1']);
+        $http->queue(200, ['secret' => 'ABC', 'otpauth_url' => 'otpauth://totp/x']);
+        $http->queue(200, array_merge(['recovery_codes' => [], 'user' => Fixtures::user()], Fixtures::pair(9)));
+        $http->queue(204);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        $result = $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
+        self::assertSame(['status' => 'mfa_setup_required', 'mfaToken' => 'mfa_s1'], $result);
+        self::assertSame('signed_out', $fox->state()['status']);
+
+        self::assertSame(['secret' => 'ABC', 'otpauthUrl' => 'otpauth://totp/x'], $fox->setupTotp(['mfaToken' => 'mfa_s1']));
+        self::assertSame('https://eu.auth.foxlogin.app/v1/client/mfa/totp/setup', (string) $http->lastRequest()->getUri());
+        self::assertSame(['mfa_token' => 'mfa_s1'], $http->lastRequestBody());
+        self::assertSame('', $http->lastRequest()->getHeaderLine('Authorization'));
+
+        $done = $fox->enableTotp(['code' => '123456', 'mfaToken' => 'mfa_s1']);
+        self::assertSame(['code' => '123456', 'mfa_token' => 'mfa_s1'], $http->lastRequestBody());
+        self::assertSame([], $done['recoveryCodes']);
+        self::assertSame('usr_eu_1', $done['user']->id);
+        self::assertSame('at9', $fox->getToken());
+
+        // Signed in: the same calls use the access token.
+        $fox->disableTotp(['code' => '654321']);
+        self::assertSame('/v1/client/mfa/totp/disable', $http->lastRequest()->getUri()->getPath());
+        self::assertSame('Bearer at9', $http->lastRequest()->getHeaderLine('Authorization'));
+        self::assertSame(['code' => '654321'], $http->lastRequestBody());
+    }
+
+    public function testSignedInUserTurnsTwoFactorOnWithTheAccessToken(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, Fixtures::session(1));
+        $http->queue(200, ['secret' => 'S', 'otpauth_url' => 'otpauth://totp/y']);
+        $http->queue(200, ['recovery_codes' => ['r1', 'r2']]);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        try {
+            $fox->setupTotp();
+            self::fail('expected signed_out');
+        } catch (FoxLoginError $e) {
+            self::assertSame('signed_out', $e->getErrorCode());
+        }
+
+        $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
+        self::assertSame('otpauth://totp/y', $fox->setupTotp()['otpauthUrl']);
+        self::assertSame('Bearer at1', $http->lastRequest()->getHeaderLine('Authorization'));
+        $r = $fox->enableTotp(['code' => '111111']);
+        self::assertSame(['recoveryCodes' => ['r1', 'r2'], 'user' => null], $r);
+        self::assertSame(['code' => '111111'], $http->lastRequestBody());
+    }
+
+    public function testGoogleProfileRequiredCarriesTheFieldsAndCompleteGoogleSignUpSendsThem(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, array_merge(['user' => array_merge(Fixtures::user(), ['profile' => ['username' => 'ada']])], Fixtures::pair(5)));
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        self::assertNull($fox->handleRedirect(['page' => '1']));
+        $r = $fox->handleRedirect([
+            'fox_status' => 'profile_required', 'fox_ticket' => 'fxc_2',
+            'fox_fields' => 'username,phone', 'fox_country' => 'DE', 'state' => 's1',
+        ], 's1');
+        self::assertSame(['status' => 'profile_required', 'ticket' => 'fxc_2', 'fields' => ['username', 'phone'], 'country' => 'DE'], $r);
+        self::assertSame(
+            ['status' => 'country_required', 'ticket' => 'fxc_3'],
+            $fox->handleRedirect(['fox_status' => 'country_required', 'fox_ticket' => 'fxc_3'])
+        );
+        self::assertNull($fox->handleRedirect(['fox_status' => 'profile_required', 'fox_ticket' => 't', 'fox_fields' => 'username'])['country']);
+
+        try {
+            $fox->handleRedirect(['fox_error' => 'access_denied', 'state' => 'x'], 's1');
+            self::fail('expected invalid_state');
+        } catch (FoxLoginError $e) {
+            self::assertSame('invalid_state', $e->getErrorCode());
+        }
+        try {
+            $fox->handleRedirect(['fox_error' => 'access_denied']);
+            self::fail('expected access_denied');
+        } catch (FoxLoginError $e) {
+            self::assertSame('access_denied', $e->getErrorCode());
+            self::assertFalse($e->isRetryable());
+        }
+
+        try {
+            $fox->completeGoogleSignUp(['ticket' => 'fxc_2', 'profile' => ['username' => 'ada', 'phone' => '0532']]);
+            self::fail('expected invalid_field');
+        } catch (FoxLoginError $e) {
+            self::assertSame('invalid_field', $e->getErrorCode());
+            self::assertSame('phone', $e->getDetails()['field']);
+        }
+        self::assertCount(0, $http->requests);
+
+        $s = $fox->completeGoogleSignUp(['ticket' => 'fxc_2', 'profile' => ['username' => 'ada', 'phone' => '+905321112233']]);
+        self::assertSame('ada', $s['user']->profile['username']);
+        self::assertSame(['ticket' => 'fxc_2', 'profile' => ['username' => 'ada', 'phone' => '+905321112233']], $http->lastRequestBody());
+    }
+
+    public function testHandleRedirectExchangesTheCodeAtFoxRegion(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, array_merge(['user' => array_merge(Fixtures::user(), ['region' => 'TR'])], Fixtures::pair(1)));
+        $fox = new FoxLogin([
+            'publishableKey' => 'pk_live_eu_x',
+            'httpClient' => $http->client,
+            'regionHosts' => ['TR' => 'http://localhost:8082'],
+        ]);
+        $r = $fox->handleRedirect(['fox_code' => 'fx1', 'fox_region' => 'tr']);
+        self::assertSame('signed_in', $r['status']);
+        self::assertSame('http://localhost:8082/v1/client/oauth/token', (string) $http->lastRequest()->getUri());
+        self::assertSame(['code' => 'fx1'], $http->lastRequestBody());
+    }
+
+    public function testCheckIpReadsTheIpCountryDecision(): void
+    {
+        $http = new MockHttp();
+        $http->queue(200, ['country' => 'US', 'sign_up_allowed' => false, 'sign_in_allowed' => true, 'ip_check' => true]);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        self::assertSame(['country' => 'US', 'signUpAllowed' => false, 'signInAllowed' => true, 'ipCheck' => true], $fox->checkIp());
+        self::assertSame('GET', $http->lastRequest()->getMethod());
+        self::assertSame('https://eu.auth.foxlogin.app/v1/client/ip', (string) $http->lastRequest()->getUri());
+        self::assertSame('pk_live_eu_x', $http->lastRequest()->getHeaderLine('X-Fox-Publishable-Key'));
+    }
+
+    public function testSmsSignInLocatesByPhoneSendsAndVerifies(): void
+    {
+        $http = new MockHttp();
+        $locates = 0;
+        $http->router = static function (RequestInterface $request) use (&$locates): Response {
+            $body = json_decode((string) $request->getBody(), true) ?? [];
+            switch ($request->getUri()->getPath()) {
+                case '/v1/client/locate':
+                    $locates++;
+                    return new Response(200, [], json_encode(
+                        ($body['phone'] ?? null) === '+905321234567' ? ['region' => 'TR', 'host' => 'https://tr.auth.foxlogin.app'] : [],
+                        JSON_THROW_ON_ERROR
+                    ));
+                case '/v1/client/sign_in/sms':
+                    return new Response(202, [], '{"status":"code_sent"}');
+                case '/v1/client/sign_in/sms/verify':
+                    return ($body['code'] ?? null) === '123456'
+                        ? new Response(200, [], json_encode(array_merge(['user' => array_merge(Fixtures::user(), ['region' => 'TR'])], Fixtures::pair(3)), JSON_THROW_ON_ERROR))
+                        : new Response(400, [], '{"error":{"code":"invalid_code","message":"x"}}');
+                default:
+                    return new Response(404, [], '{"error":{"code":"not_found","message":"x"}}');
+            }
+        };
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
+
+        try {
+            $fox->sendSmsCode(['phone' => '0532']);
+            self::fail('expected invalid_field');
+        } catch (FoxLoginError $e) {
+            self::assertSame('invalid_field', $e->getErrorCode());
+        }
+        self::assertCount(0, $http->requests);
+
+        self::assertSame(['status' => 'code_sent'], $fox->sendSmsCode(['phone' => '+90 532 123 45 67']));
+        self::assertContains('tr.auth.foxlogin.app/v1/client/sign_in/sms', $http->hostPaths());
+        self::assertSame(['phone' => '+905321234567'], $http->lastRequestBody());
+
+        $r = $fox->signInWithSms(['phone' => '+905321234567', 'code' => '123456']);
+        self::assertSame('signed_in', $r['status']);
+        self::assertContains('tr.auth.foxlogin.app/v1/client/sign_in/sms/verify', $http->hostPaths());
+        self::assertSame(1, $locates, 'the phone region is cached');
+        self::assertSame('at3', $fox->getToken());
+    }
 }
