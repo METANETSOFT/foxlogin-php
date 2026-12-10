@@ -24,6 +24,9 @@ use GuzzleHttp\ClientInterface;
  */
 final class FoxLogin
 {
+    private const SOCIAL_PROVIDERS = ['google', 'microsoft', 'github', 'apple'];
+    private const HOSTED_PAGES = ['sign-in', 'sign-up', 'reset-password'];
+
     /** `pk_live_eu_...` -> `eu`. */
     public static function regionFromPublishableKey(string $key): string
     {
@@ -46,7 +49,9 @@ final class FoxLogin
     /**
      * `host` is the host of the user's region: refresh, sign-out and profile calls go there.
      *
-     * @var array{host: ?string, user: User, refresh_token: string, access_token: string, expires_at: int}|null
+     * `session_id` is null in sessions stored before 0.10.0.
+     *
+     * @var array{host: ?string, user: User, refresh_token: string, access_token: string, expires_at: int, session_id: ?string}|null
      */
     private ?array $session = null;
 
@@ -114,6 +119,7 @@ final class FoxLogin
             'refresh_token' => (string) $decoded['refresh_token'],
             'access_token' => (string) $decoded['access_token'],
             'expires_at' => (int) $decoded['expires_at'],
+            'session_id' => isset($decoded['session_id']) && is_string($decoded['session_id']) ? $decoded['session_id'] : null,
         ];
     }
 
@@ -243,6 +249,7 @@ final class FoxLogin
             'refresh_token' => $tokens->refreshToken,
             'access_token' => $tokens->accessToken,
             'expires_at' => (int) (microtime(true) * 1000) + $tokens->expiresIn * 1000,
+            'session_id' => $tokens->sessionId !== '' ? $tokens->sessionId : ($this->session['session_id'] ?? null),
         ];
         $this->persist();
         $this->emit();
@@ -260,6 +267,7 @@ final class FoxLogin
             'refresh_token' => $session['refresh_token'],
             'access_token' => $session['access_token'],
             'expires_at' => $session['expires_at'],
+            'session_id' => $session['session_id'],
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -421,8 +429,11 @@ final class FoxLogin
      * `setupTotp(['mfaToken' => ...])`, then `enableTotp(['code' => ..., 'mfaToken' => ...])`
      * signs in).
      *
+     * Both second-factor steps carry `factors` when the server sends them: what the user has
+     * (`totp`, `sms`, `passkey`), or may set up. Older servers leave it out.
+     *
      * @param array<string, mixed> $body
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
      */
     private function completeSignIn(string $path, array $body, ?string $host = null): array
     {
@@ -432,7 +443,11 @@ final class FoxLogin
         if ($status === 'mfa_required' || $status === 'mfa_setup_required') {
             $mfaToken = (string) $data['mfa_token'];
             $this->mfaHosts[$mfaToken] = $host;
-            return ['status' => $status, 'mfaToken' => $mfaToken];
+            $result = ['status' => $status, 'mfaToken' => $mfaToken];
+            if (is_array($data['factors'] ?? null)) {
+                $result['factors'] = array_values(array_filter($data['factors'], 'is_string'));
+            }
+            return $result;
         }
         $session = Session::fromArray($data);
         // The session belongs to the user's region (a Google sign-up may be created elsewhere).
@@ -460,19 +475,21 @@ final class FoxLogin
     }
 
     /**
-     * Second step when a sign-in-shaped call returned `mfa_required`: a TOTP or recovery code.
-     * Stores the session.
+     * Second step when a sign-in-shaped call returned `mfa_required`: a TOTP, recovery or SMS
+     * code. `factor` names it (`totp`, `recovery`, or `sms` after `sendMfaSmsCode()`); left out,
+     * the server decides. Stores the session.
      *
-     * @param array{mfaToken: string, code: string} $input
+     * @param array{mfaToken: string, code: string, factor?: string} $input
      */
     public function verifyMfa(array $input): User
     {
         // Verified at the region that issued the MFA token.
         $host = $this->mfaHosts[$input['mfaToken']] ?? $this->baseUrl;
-        $data = $this->post('/v1/client/sign_in/mfa', [
-            'mfa_token' => $input['mfaToken'],
-            'code' => $input['code'],
-        ], $host) ?? [];
+        $body = ['mfa_token' => $input['mfaToken'], 'code' => $input['code']];
+        if (($input['factor'] ?? '') !== '') {
+            $body['factor'] = $input['factor'];
+        }
+        $data = $this->post('/v1/client/sign_in/mfa', $body, $host) ?? [];
         unset($this->mfaHosts[$input['mfaToken']]);
         $session = Session::fromArray($data);
         $this->save($session->user, $session->tokens, $host);
@@ -625,16 +642,22 @@ final class FoxLogin
     }
 
     /**
-     * Emails a password reset code. Always resolves to `['status' => 'code_sent']`.
+     * Emails a password reset. When the application resets by link
+     * (`getAppConfig()->passwordReset['method'] === 'link'`), the email links to `redirectUrl`
+     * (one of the application's redirect URLs) with a `prt_…` token: read it there and call
+     * `confirmPasswordResetLink()`. Resolves to `code_sent` (or `link_sent`).
      *
-     * @param array{email: string} $input
+     * @param array{email: string, redirectUrl?: string} $input
      * @return array{status: string}
      */
     public function startPasswordReset(array $input): array
     {
-        /** @var array{status: string} $result */
-        $result = $this->post('/v1/client/password_reset', $input, $this->hostForEmail($input['email'])) ?? [];
-        return $result;
+        $body = ['email' => $input['email']];
+        if (($input['redirectUrl'] ?? '') !== '') {
+            $body['redirect_url'] = $input['redirectUrl'];
+        }
+        $result = $this->post('/v1/client/password_reset', $body, $this->hostForEmail($input['email']));
+        return self::status($result, 'code_sent');
     }
 
     /**
@@ -658,6 +681,23 @@ final class FoxLogin
      */
     public function googleSignInUrl(array $input): string
     {
+        return $this->oauthSignInUrl(['provider' => 'google'] + $input);
+    }
+
+    /**
+     * The URL that starts sign-in with `provider` (`google`, `microsoft`, `github` or `apple`);
+     * redirect the browser to it. The return is handled by `handleRedirect()` the same way for
+     * every provider. Any other provider throws `invalid_provider` (status 0,
+     * `getDetails()['field'] === 'provider'`).
+     *
+     * @param array{provider: string, redirectUri: string, state?: string, country?: string} $input
+     */
+    public function oauthSignInUrl(array $input): string
+    {
+        $provider = (string) ($input['provider'] ?? '');
+        if (!in_array($provider, self::SOCIAL_PROVIDERS, true)) {
+            throw new FoxLoginError(0, 'invalid_provider', 'Provider must be one of: google, microsoft, github, apple.', false, null, null, ['field' => 'provider']);
+        }
         $query = ['publishable_key' => $this->key, 'redirect_uri' => $input['redirectUri']];
         if (($input['state'] ?? '') !== '') {
             $query['state'] = $input['state'];
@@ -665,12 +705,14 @@ final class FoxLogin
         if (($input['country'] ?? '') !== '') {
             $query['country'] = $input['country'];
         }
-        return $this->baseUrl . '/v1/oauth/google/start?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        return $this->baseUrl . '/v1/oauth/' . $provider . '/start?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
     }
 
     /**
-     * Call on the redirect URI with its query parameters (`$_GET`). Returns `null` when they are
-     * not a Fox Login return; otherwise signs in (`signed_in` / `mfa_required` /
+     * Call on the redirect URI with its query parameters (`$_GET`), for every provider and for
+     * magic links. Returns `null` when they are not a Fox Login return; a magic link
+     * (`fox_magic`) signs in without a state check (it may be opened in another browser than the
+     * one that asked for it); otherwise signs in (`signed_in` / `mfa_required` /
      * `mfa_setup_required`, the code is exchanged at `fox_region`), or, for a new user, asks
      * first: `country_required` (the country) or `profile_required` (the application's required
      * fields in `fields`, plus the country when `country` is null). Then call
@@ -688,15 +730,19 @@ final class FoxLogin
     public function handleRedirect(array $query, ?string $expectedState = null): ?array
     {
         $q = static fn (string $k): ?string => isset($query[$k]) && is_string($query[$k]) ? $query[$k] : null;
-        if ($q('fox_code') === null && $q('fox_status') === null && $q('fox_error') === null) {
+        if ($q('fox_code') === null && $q('fox_status') === null && $q('fox_error') === null && $q('fox_magic') === null) {
             return null;
+        }
+        $magic = $q('fox_magic');
+        if ($magic !== null && $magic !== '') {
+            return $this->signInWithMagicLink(['token' => $magic, 'region' => $q('fox_region')]);
         }
         if ($expectedState !== null && $expectedState !== '' && $q('state') !== $expectedState) {
             throw new FoxLoginError(400, 'invalid_state', 'The sign-in did not start in this browser. Start again.');
         }
         $err = $q('fox_error');
         if ($err !== null && $err !== '') {
-            throw new FoxLoginError(400, $err, "Google sign-in did not finish ({$err}).", $err !== 'access_denied');
+            throw new FoxLoginError(400, $err, "The sign-in did not finish ({$err}).", $err !== 'access_denied' && $err !== 'email_not_verified');
         }
         $status = $q('fox_status');
         if ($status === 'country_required') {
@@ -868,6 +914,656 @@ final class FoxLogin
             $this->emit();
         }
         return $user;
+    }
+
+    /**
+     * @param array<string, mixed>|null $result
+     * @return array{status: string}
+     */
+    private static function status(?array $result, string $default): array
+    {
+        return ['status' => is_string($result['status'] ?? null) ? $result['status'] : $default];
+    }
+
+    /** The host of the region a token names (`prt_tr_…`, `fit_eu_…`), or the entry host. */
+    private function hostOfToken(string $token, string $prefix): string
+    {
+        if (preg_match('/^(prt|fit)_([a-z]{2})_/', $token, $m) === 1 && $m[1] === $prefix) {
+            return $this->hostOf($m[2]);
+        }
+        return $this->baseUrl;
+    }
+
+    /** The host to retry at for a 409 `wrong_region` answer, or null. */
+    private function wrongRegionHost(FoxLoginError $e): ?string
+    {
+        $host = $e->getDetails()['host'] ?? null;
+        if ($e->getErrorCode() !== 'wrong_region' || !is_string($host) || $host === '') {
+            return null;
+        }
+        $region = strtoupper((string) ($e->getDetails()['region'] ?? ''));
+        return $this->hostOverrides[$region] ?? rtrim($host, '/');
+    }
+
+    /**
+     * @param array<string, mixed>|null $profile
+     */
+    private static function checkProfilePhone(?array $profile): void
+    {
+        $phone = $profile['phone'] ?? null;
+        if (is_string($phone) && trim($phone) !== '' && Validate::normalizePhone($phone) === null) {
+            throw self::invalidPhone();
+        }
+    }
+
+    /**
+     * A call for the signed-in user, at their region. Throws `signed_out` (401) without a session.
+     *
+     * @param array<string, mixed>|null $body
+     * @return array<string, mixed>|null
+     */
+    private function authed(string $method, string $path, ?array $body = null): ?array
+    {
+        $token = $this->getToken();
+        if ($token === null) {
+            throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
+        }
+        return $this->http->request(
+            $method,
+            $this->sessionHost() . $path,
+            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $token],
+            $body
+        );
+    }
+
+    // ---- Sign-up in steps (SDK contract 0.10) ----
+
+    /**
+     * Sign-up in steps, step 1: emails a code to the address. Always resolves to
+     * `['status' => 'verification_sent']`, also when the address already has an account. Goes to
+     * the region of `country` (following one `wrong_region` answer). A malformed email throws
+     * `invalid_email` (status 0) before anything is sent.
+     *
+     * @param array{email: string, country: string} $input
+     * @return array{status: string}
+     */
+    public function startSignUp(array $input): array
+    {
+        $email = (string) ($input['email'] ?? '');
+        if (!Validate::isValidEmail($email)) {
+            throw new FoxLoginError(0, 'invalid_email', 'Enter a valid email address.', false, null, null, ['field' => 'email']);
+        }
+        $body = ['email' => $email, 'country' => (string) $input['country']];
+        $host = $this->hostOf($this->regionForCountry((string) $input['country']));
+        try {
+            $result = $this->post('/v1/client/sign_up/start', $body, $host);
+        } catch (FoxLoginError $e) {
+            $host = $this->wrongRegionHost($e) ?? throw $e;
+            $result = $this->post('/v1/client/sign_up/start', $body, $host);
+        }
+        $this->emailHosts[strtolower(trim($email))] = $host;
+        return self::status($result, 'verification_sent');
+    }
+
+    /**
+     * Step 2 (optional): is the emailed code right? Resolves to `['status' => 'code_valid']`; the
+     * code stays usable for `completeSignUp()`. A wrong code throws.
+     *
+     * @param array{email: string, code: string} $input
+     * @return array{status: string}
+     */
+    public function checkSignUpCode(array $input): array
+    {
+        $result = $this->post(
+            '/v1/client/sign_up/code',
+            ['email' => $input['email'], 'code' => $input['code']],
+            $this->hostForEmail($input['email'])
+        );
+        return self::status($result, 'code_valid');
+    }
+
+    /**
+     * Step 3: creates the account with the code and the password (plus `name` and the values of
+     * the application's user fields in `profile`) and signs in. A malformed profile phone throws
+     * `invalid_field` (status 0) before anything is sent.
+     *
+     * @param array{email: string, code: string, password: string, name?: string, profile?: array<string, mixed>} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function completeSignUp(array $input): array
+    {
+        self::checkProfilePhone($input['profile'] ?? null);
+        $body = ['email' => $input['email'], 'code' => $input['code'], 'password' => $input['password']];
+        if (isset($input['name'])) {
+            $body['name'] = $input['name'];
+        }
+        if (isset($input['profile'])) {
+            $body['profile'] = $input['profile'];
+        }
+        return $this->completeSignIn('/v1/client/sign_up/complete', $body, $this->hostForEmail($input['email']));
+    }
+
+    // ---- Password reset by link ----
+
+    /**
+     * Whether the token of a password reset link (`prt_…`) is still usable:
+     * `['status' => 'valid']`. Sent to the region the token names.
+     *
+     * @param array{token: string} $input
+     * @return array{status: string}
+     */
+    public function checkPasswordResetLink(array $input): array
+    {
+        $token = (string) $input['token'];
+        return self::status($this->post('/v1/client/password_reset/link/check', ['token' => $token], $this->hostOfToken($token, 'prt')), 'valid');
+    }
+
+    /**
+     * Sets the new password with the token of a reset link, ends all other sessions and signs in.
+     *
+     * @param array{token: string, password: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function confirmPasswordResetLink(array $input): array
+    {
+        $token = (string) $input['token'];
+        return $this->completeSignIn(
+            '/v1/client/password_reset/link/confirm',
+            ['token' => $token, 'password' => $input['password']],
+            $this->hostOfToken($token, 'prt')
+        );
+    }
+
+    // ---- Step-up ----
+
+    /**
+     * The signed-in user confirms it is them, with their `password` or a second-factor `code`
+     * (TOTP, recovery or SMS; exactly one). The stored access token is replaced with a fresh one
+     * whose `auth_time` (and `mfa_time` for a code) is now; the refresh token stays. Call it when
+     * your backend answers `step_up_required` (see `TokenVerifier::requireFreshAuth()`), then send
+     * the request again. Both or neither throws `invalid_field` (status 0) before anything is sent.
+     *
+     * @param array{password?: string, code?: string} $input
+     * @return array{authTime: int, amr: list<string>, mfa: bool}
+     */
+    public function stepUp(array $input): array
+    {
+        $password = (string) ($input['password'] ?? '');
+        $code = (string) ($input['code'] ?? '');
+        if (($password !== '') === ($code !== '')) {
+            throw new FoxLoginError(0, 'invalid_field', 'Give the password or a code, not both.', false, null, null, ['field' => $password !== '' ? 'code' : 'password']);
+        }
+        $r = $this->authed('POST', '/v1/client/step_up', $password !== '' ? ['password' => $password] : ['code' => $code]) ?? [];
+        if (is_string($r['access_token'] ?? null) && $r['access_token'] !== '' && $this->session !== null) {
+            $this->session['access_token'] = $r['access_token'];
+            $this->session['expires_at'] = (int) (microtime(true) * 1000) + (int) ($r['expires_in'] ?? 0) * 1000;
+            if (is_string($r['session_id'] ?? null) && $r['session_id'] !== '') {
+                $this->session['session_id'] = $r['session_id'];
+            }
+            $this->persist();
+        }
+        return [
+            'authTime' => (int) ($r['auth_time'] ?? 0),
+            'amr' => is_array($r['amr'] ?? null) ? array_values(array_filter($r['amr'], 'is_string')) : [],
+            'mfa' => ($r['mfa'] ?? false) === true,
+        ];
+    }
+
+    // ---- Invitations ----
+
+    /**
+     * What an invitation link (`fit_…` token) invites to: the application, the email (already
+     * verified), the country, prefilled name and profile, the fields to fill in and whether a
+     * password may or must be set. Sent to the region the token names (following one
+     * `wrong_region` answer).
+     *
+     * @param array{token: string} $input
+     * @return array{status: string, application: array{id: string, name: string}, email: string, country: ?string, name: ?string, profile: array<string, mixed>, inviterName: ?string, labels: array<string, string>, redirectUrl: ?string, expiresAt: ?string, password: array{allowed: bool, required: bool}, userFields: array<string, mixed>}
+     */
+    public function lookupInvitation(array $input): array
+    {
+        $token = (string) $input['token'];
+        try {
+            $r = $this->post('/v1/client/invitations/lookup', ['token' => $token], $this->hostOfToken($token, 'fit'));
+        } catch (FoxLoginError $e) {
+            $r = $this->post('/v1/client/invitations/lookup', ['token' => $token], $this->wrongRegionHost($e) ?? throw $e);
+        }
+        $r ??= [];
+        $str = static fn (string $k): ?string => is_string($r[$k] ?? null) ? $r[$k] : null;
+        $app = is_array($r['application'] ?? null) ? $r['application'] : [];
+        $password = is_array($r['password'] ?? null) ? $r['password'] : [];
+        return [
+            'status' => $str('status') ?? '',
+            'application' => ['id' => (string) ($app['id'] ?? ''), 'name' => (string) ($app['name'] ?? '')],
+            'email' => $str('email') ?? '',
+            'country' => $str('country'),
+            'name' => $str('name'),
+            'profile' => is_array($r['profile'] ?? null) ? $r['profile'] : [],
+            'inviterName' => $str('inviter_name'),
+            'labels' => is_array($r['labels'] ?? null) ? $r['labels'] : [],
+            'redirectUrl' => $str('redirect_url'),
+            'expiresAt' => $str('expires_at'),
+            'password' => ['allowed' => ($password['allowed'] ?? false) === true, 'required' => ($password['required'] ?? false) === true],
+            'userFields' => is_array($r['user_fields'] ?? null) ? $r['user_fields'] : [],
+        ];
+    }
+
+    /**
+     * Accepts an invitation: creates the account (the email is already verified) and signs in.
+     * `password` when the invitation asks for one. A malformed profile phone throws
+     * `invalid_field` (status 0) before anything is sent.
+     *
+     * @param array{token: string, password?: string, name?: string, profile?: array<string, mixed>} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function acceptInvitation(array $input): array
+    {
+        self::checkProfilePhone($input['profile'] ?? null);
+        $token = (string) $input['token'];
+        $body = ['token' => $token];
+        foreach (['password', 'name', 'profile'] as $k) {
+            if (isset($input[$k])) {
+                $body[$k] = $input[$k];
+            }
+        }
+        try {
+            return $this->completeSignIn('/v1/client/invitations/accept', $body, $this->hostOfToken($token, 'fit'));
+        } catch (FoxLoginError $e) {
+            return $this->completeSignIn('/v1/client/invitations/accept', $body, $this->wrongRegionHost($e) ?? throw $e);
+        }
+    }
+
+    // ---- Magic links ----
+
+    /**
+     * Emails a sign-in link. `redirectUri` is your page the link returns to (one of the
+     * application's redirect URLs), with `fox_magic` and `fox_region` in the query:
+     * `handleRedirect($_GET)` signs in there. Always resolves to `['status' => 'link_sent']`.
+     *
+     * @param array{email: string, redirectUri: string} $input
+     * @return array{status: string}
+     */
+    public function sendMagicLink(array $input): array
+    {
+        $result = $this->post(
+            '/v1/client/sign_in/magic_link',
+            ['email' => $input['email'], 'redirect_uri' => $input['redirectUri']],
+            $this->hostForEmail($input['email'])
+        );
+        return self::status($result, 'link_sent');
+    }
+
+    /**
+     * Signs in with the token of a magic link (`fox_magic`), at the region it names
+     * (`fox_region`; left out, the entry host). No state check: the link may be opened in another
+     * browser than the one that asked for it.
+     *
+     * @param array{token: string, region?: ?string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function signInWithMagicLink(array $input): array
+    {
+        $region = $input['region'] ?? null;
+        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->baseUrl;
+        return $this->completeSignIn('/v1/client/sign_in/magic_link/verify', ['token' => $input['token']], $host);
+    }
+
+    // ---- SMS two-factor ----
+
+    /**
+     * Texts the code during a sign-in that returned `mfa_required` with `sms` in its `factors`.
+     * Then call `verifyMfa(['mfaToken' => ..., 'code' => ..., 'factor' => 'sms'])`.
+     *
+     * @param array{mfaToken: string} $input
+     * @return array{status: string}
+     */
+    public function sendMfaSmsCode(array $input): array
+    {
+        $mfaToken = (string) $input['mfaToken'];
+        $result = $this->post('/v1/client/sign_in/mfa/sms', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->baseUrl);
+        return self::status($result, 'code_sent');
+    }
+
+    /**
+     * Starts SMS two-factor setup: texts a code to `phone`. For the signed-in user, or with the
+     * `mfaToken` of `mfa_setup_required`. A malformed number throws `invalid_field` (status 0)
+     * before anything is sent.
+     *
+     * @param array{phone: string, mfaToken?: string} $input
+     * @return array{status: string}
+     */
+    public function setupSmsMfa(array $input): array
+    {
+        $phone = Validate::normalizePhone((string) ($input['phone'] ?? ''));
+        if ($phone === null) {
+            throw self::invalidPhone();
+        }
+        return self::status($this->mfaCall('/v1/client/mfa/sms/setup', ['phone' => $phone], $input['mfaToken'] ?? null), 'code_sent');
+    }
+
+    /**
+     * Turns SMS two-factor on with the texted code. With `mfaToken` the waiting sign-in finishes
+     * too (the session is stored) and `user` is the signed-in user.
+     *
+     * @param array{code: string, mfaToken?: string} $input
+     * @return array{phone: string, user: ?User}
+     */
+    public function enableSmsMfa(array $input): array
+    {
+        $mfaToken = $input['mfaToken'] ?? null;
+        $r = $this->mfaCall('/v1/client/mfa/sms/enable', ['code' => $input['code']], $mfaToken) ?? [];
+        $user = null;
+        if ($mfaToken !== null && $mfaToken !== '' && isset($r['user'], $r['access_token'])) {
+            $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+            unset($this->mfaHosts[$mfaToken]);
+            $session = Session::fromArray($r);
+            $this->save($session->user, $session->tokens, $host);
+            $user = $session->user;
+        }
+        return ['phone' => is_string($r['phone'] ?? null) ? $r['phone'] : '', 'user' => $user];
+    }
+
+    /**
+     * Texts a code to the signed-in user's two-factor phone (to remove the factor, or for
+     * `stepUp()`).
+     *
+     * @return array{status: string}
+     */
+    public function sendSmsMfaCode(): array
+    {
+        return self::status($this->mfaCall('/v1/client/mfa/sms/send', []), 'code_sent');
+    }
+
+    /**
+     * Turns SMS two-factor off for the signed-in user; needs a current code.
+     *
+     * @param array{code: string} $input
+     */
+    public function removeSmsMfa(array $input): void
+    {
+        $this->mfaCall('/v1/client/mfa/sms/remove', ['code' => $input['code']]);
+    }
+
+    // ---- Passkeys ----
+    // PHP runs on the server: the browser runs the WebAuthn prompt with `options`
+    // (navigator.credentials.create / .get with { publicKey: options }) and posts the
+    // credential's JSON (credential.toJSON()) back; pass it here as an array or a JSON string.
+
+    /**
+     * @param array<string, mixed>|null $r
+     * @return array{passkeyToken: string, options: array<string, mixed>, expiresIn: int}
+     */
+    private static function challenge(?array $r): array
+    {
+        return [
+            'passkeyToken' => (string) ($r['passkey_token'] ?? ''),
+            'options' => is_array($r['options'] ?? null) ? $r['options'] : [],
+            'expiresIn' => (int) ($r['expires_in'] ?? 0),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed>|null $r
+     * @return array{id: string, name: string, backedUp: bool, createdAt: ?string, lastUsedAt: ?string}
+     */
+    private static function passkey(?array $r): array
+    {
+        return [
+            'id' => (string) ($r['id'] ?? ''),
+            'name' => (string) ($r['name'] ?? ''),
+            'backedUp' => ($r['backed_up'] ?? false) === true,
+            'createdAt' => is_string($r['created_at'] ?? null) ? $r['created_at'] : null,
+            'lastUsedAt' => is_string($r['last_used_at'] ?? null) ? $r['last_used_at'] : null,
+        ];
+    }
+
+    /**
+     * @param mixed $credential
+     * @return array<string, mixed>
+     */
+    private static function credential(mixed $credential): array
+    {
+        if (is_string($credential)) {
+            $credential = json_decode($credential, true);
+        }
+        if (!is_array($credential) || $credential === []) {
+            throw new FoxLoginError(0, 'invalid_field', "credential: the authenticator's answer must be a JSON object.", false, null, null, ['field' => 'credential']);
+        }
+        return $credential;
+    }
+
+    /**
+     * Step 1 of the signed-in user adding a passkey: the creation options.
+     *
+     * @return array{passkeyToken: string, options: array<string, mixed>, expiresIn: int}
+     */
+    public function startPasskeyRegistration(): array
+    {
+        return self::challenge($this->authed('POST', '/v1/client/passkeys/register/start'));
+    }
+
+    /**
+     * Step 2: the authenticator's answer. Without `name` the server names the passkey.
+     *
+     * @param array{passkeyToken: string, credential: array<string, mixed>|string, name?: string} $input
+     * @return array{id: string, name: string, backedUp: bool, createdAt: ?string, lastUsedAt: ?string}
+     */
+    public function finishPasskeyRegistration(array $input): array
+    {
+        $body = ['passkey_token' => $input['passkeyToken'], 'credential' => self::credential($input['credential'] ?? null)];
+        if (($input['name'] ?? '') !== '') {
+            $body['name'] = $input['name'];
+        }
+        return self::passkey($this->authed('POST', '/v1/client/passkeys/register/finish', $body));
+    }
+
+    /**
+     * The signed-in user's passkeys.
+     *
+     * @return list<array{id: string, name: string, backedUp: bool, createdAt: ?string, lastUsedAt: ?string}>
+     */
+    public function listPasskeys(): array
+    {
+        $r = $this->authed('GET', '/v1/client/passkeys') ?? [];
+        $items = is_array($r['data'] ?? null) ? $r['data'] : [];
+        return array_values(array_map(static fn (array $p): array => self::passkey($p), array_filter($items, 'is_array')));
+    }
+
+    /**
+     * Renames one of the signed-in user's passkeys.
+     *
+     * @param array{id: string, name: string} $input
+     * @return array{id: string, name: string, backedUp: bool, createdAt: ?string, lastUsedAt: ?string}
+     */
+    public function renamePasskey(array $input): array
+    {
+        return self::passkey($this->authed('PATCH', '/v1/client/passkeys/' . rawurlencode((string) $input['id']), ['name' => $input['name']]));
+    }
+
+    /**
+     * Removes one of the signed-in user's passkeys.
+     *
+     * @param array{id: string} $input
+     */
+    public function deletePasskey(array $input): void
+    {
+        $this->authed('DELETE', '/v1/client/passkeys/' . rawurlencode((string) $input['id']));
+    }
+
+    /**
+     * Starts a sign-in with a passkey, with no email typed: the request options.
+     *
+     * @return array{passkeyToken: string, options: array<string, mixed>, expiresIn: int}
+     */
+    public function startPasskeySignIn(): array
+    {
+        return self::challenge($this->http->request(
+            'POST',
+            $this->baseUrl . '/v1/client/sign_in/passkey',
+            ['X-Fox-Publishable-Key' => $this->key]
+        ));
+    }
+
+    /**
+     * Sends the authenticator's answer and signs the user in.
+     *
+     * @param array{passkeyToken: string, credential: array<string, mixed>|string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function finishPasskeySignIn(array $input): array
+    {
+        $body = ['passkey_token' => $input['passkeyToken'], 'credential' => self::credential($input['credential'] ?? null)];
+        return $this->completeSignIn('/v1/client/sign_in/passkey/verify', $body, $this->baseUrl);
+    }
+
+    /**
+     * The request options for the user's passkey during a sign-in that returned `mfa_required`
+     * with `passkey` in its `factors`.
+     *
+     * @param array{mfaToken: string} $input
+     * @return array{passkeyToken: string, options: array<string, mixed>, expiresIn: int}
+     */
+    public function startPasskeyMfa(array $input): array
+    {
+        $mfaToken = (string) $input['mfaToken'];
+        return self::challenge($this->post('/v1/client/sign_in/mfa/passkey', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->baseUrl));
+    }
+
+    /**
+     * Uses the passkey as the second factor: finishes the sign-in, stores the session and
+     * returns the user.
+     *
+     * @param array{mfaToken: string, passkeyToken: string, credential: array<string, mixed>|string} $input
+     */
+    public function finishPasskeyMfa(array $input): User
+    {
+        $mfaToken = (string) $input['mfaToken'];
+        $body = [
+            'mfa_token' => $mfaToken,
+            'passkey_token' => $input['passkeyToken'],
+            'credential' => self::credential($input['credential'] ?? null),
+        ];
+        $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+        $session = Session::fromArray($this->post('/v1/client/sign_in/mfa/passkey/verify', $body, $host) ?? []);
+        unset($this->mfaHosts[$mfaToken]);
+        $this->save($session->user, $session->tokens, $host);
+        return $session->user;
+    }
+
+    // ---- Hosted pages ----
+
+    /**
+     * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages.
+     * Keep `verifier` (in the user's PHP session) until the return.
+     *
+     * @return array{verifier: string, challenge: string}
+     */
+    public static function createPkce(): array
+    {
+        $verifier = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+        $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+        return ['verifier' => $verifier, 'challenge' => $challenge];
+    }
+
+    /**
+     * The URL of a page Fox Login hosts for the application; redirect the browser to it. `page`
+     * is `sign-in` (default), `sign-up` or `reset-password`; `locale` `en`, `tr` or `de`. Keep
+     * `state` (required) and the PKCE verifier; the page returns to `redirectUri` with `code`,
+     * `state` and `fox_region` for `handleHostedRedirect()`.
+     *
+     * @param array{redirectUri: string, state: string, codeChallenge: string, page?: string, locale?: string} $input
+     */
+    public function hostedSignInUrl(array $input): string
+    {
+        $page = ($input['page'] ?? '') !== '' ? (string) $input['page'] : 'sign-in';
+        if (!in_array($page, self::HOSTED_PAGES, true)) {
+            throw new FoxLoginError(0, 'invalid_field', 'page must be sign-in, sign-up or reset-password.', false, null, null, ['field' => 'page']);
+        }
+        if (($input['state'] ?? '') === '') {
+            throw new FoxLoginError(0, 'invalid_state', 'state is required: keep it and compare it on return.');
+        }
+        $query = [
+            'publishable_key' => $this->key,
+            'redirect_uri' => $input['redirectUri'],
+            'state' => $input['state'],
+            'code_challenge' => $input['codeChallenge'],
+            'code_challenge_method' => 'S256',
+        ];
+        if (($input['locale'] ?? '') !== '') {
+            $query['locale'] = $input['locale'];
+        }
+        return $this->baseUrl . '/hosted/' . $page . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /**
+     * Exchanges the code a hosted page returned for a session, at the region in `fox_region`
+     * (`region`; left out, the entry host). A refused code is `invalid_grant` (400) with
+     * `getDetails()['reason']`.
+     *
+     * @param array{code: string, codeVerifier: string, redirectUri: string, region?: ?string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function exchangeHostedCode(array $input): array
+    {
+        $region = $input['region'] ?? null;
+        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->baseUrl;
+        return $this->completeSignIn('/v1/client/hosted/token', [
+            'code' => $input['code'],
+            'code_verifier' => $input['codeVerifier'],
+            'redirect_uri' => $input['redirectUri'],
+        ], $host);
+    }
+
+    /**
+     * Call on the page a hosted page returns to, with its query (`$_GET`) and what you kept.
+     * Returns `null` when there is no `code`; throws `invalid_state` (400) unless the returned
+     * `state` equals `state` (compared in constant time, before anything is sent); otherwise
+     * exchanges the code at `fox_region` and signs the user in.
+     *
+     * @param array<string, mixed> $query
+     * @param array{state: string, codeVerifier: string, redirectUri: string} $kept
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|null
+     */
+    public function handleHostedRedirect(array $query, array $kept): ?array
+    {
+        $code = is_string($query['code'] ?? null) ? $query['code'] : '';
+        if ($code === '') {
+            return null;
+        }
+        $returned = is_string($query['state'] ?? null) ? $query['state'] : null;
+        $state = (string) ($kept['state'] ?? '');
+        if ($state === '' || $returned === null || !hash_equals($state, $returned)) {
+            throw new FoxLoginError(400, 'invalid_state', 'The sign-in did not start in this browser. Start again.');
+        }
+        $region = is_string($query['fox_region'] ?? null) ? $query['fox_region'] : null;
+        return $this->exchangeHostedCode([
+            'code' => $code,
+            'codeVerifier' => $kept['codeVerifier'],
+            'redirectUri' => $kept['redirectUri'],
+            'region' => $region,
+        ]);
+    }
+
+    /**
+     * The URL of the hosted sign-out page for the current session, at the user's region; null
+     * when nobody is signed in or the stored session has no id (stored before 0.10.0).
+     *
+     * @param array{redirectUri: string, state?: string, locale?: string} $input
+     */
+    public function hostedSignOutUrl(array $input): ?string
+    {
+        $sessionId = $this->session['session_id'] ?? null;
+        if (!is_string($sessionId) || $sessionId === '') {
+            return null;
+        }
+        $query = ['publishable_key' => $this->key, 'redirect_uri' => $input['redirectUri'], 'session_id' => $sessionId];
+        if (($input['state'] ?? '') !== '') {
+            $query['state'] = $input['state'];
+        }
+        if (($input['locale'] ?? '') !== '') {
+            $query['locale'] = $input['locale'];
+        }
+        return $this->sessionHost() . '/hosted/sign-out?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
     }
 
     /** Ends the session on the server and locally. */

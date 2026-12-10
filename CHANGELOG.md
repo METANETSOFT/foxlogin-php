@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.10.0-beta.1 — 2026-12-10
+
+Pre-release for SDK contract 0.10. Versions come from git tags: the owner tags `v0.10.0-beta.1`.
+
+- Token verification: EdDSA and ML-DSA-44 (RFC 9964, JWK `kty: "AKP"`) keys in one JWKS; the
+  key is chosen by `kid` and the token's `alg` must be that key's algorithm; tokens without
+  `kid`, with `crit` or `b64` are refused; `nbf` and a non-empty `sub` are checked. New
+  `algorithm` option pins the application's algorithm (`invalid_option` for anything other than
+  `EdDSA` / `ML-DSA-44`); `Application::$tokenAlg`. The JWKS is cached for an hour and an unknown
+  `kid` refetches it at most every 30 s; a failing JWKS endpoint throws `jwks_fetch_failed`
+  (status = HTTP status or 0, retryable on 5xx and network errors). The `keys` option takes a
+  JWKS too. **ML-DSA-44 tokens fail closed** (`invalid_token`): there is no maintained PHP
+  implementation of ML-DSA.
+- `SessionClaims` gains `amr`, `authTime`, `mfa`, `mfaTime`, `email`, `emailVerified`;
+  `TokenVerifier::requireFreshAuth($claims, ['maxAge', 'mfa', 'mfaMaxAge'])` throws
+  `step_up_required` (403, `details.factor` `password` or `mfa`).
+- Client: sign-up in steps (`startSignUp`, `checkSignUpCode`, `completeSignUp`); password reset
+  by link (`startPasswordReset` takes `redirectUrl`, `checkPasswordResetLink`,
+  `confirmPasswordResetLink`); `stepUp`; invitations (`lookupInvitation`, `acceptInvitation`);
+  `oauthSignInUrl` for Google, Microsoft, GitHub and Apple (`invalid_provider` otherwise);
+  magic links (`sendMagicLink`, `signInWithMagicLink`, `handleRedirect` reads `fox_magic`);
+  SMS two-factor (`sendMfaSmsCode`, `verifyMfa` takes `factor`, `setupSmsMfa`, `enableSmsMfa`,
+  `sendSmsMfaCode`, `removeSmsMfa`); passkeys (registration, list, rename, delete, sign-in and
+  second factor); hosted pages (`createPkce`, `hostedSignInUrl`, `exchangeHostedCode`,
+  `handleHostedRedirect`, `hostedSignOutUrl`). `mfa_required` / `mfa_setup_required` results
+  carry `factors` when the server sends them; the stored session keeps its `session_id`.
+  `handleRedirect` errors read "The sign-in did not finish (…)." and are not retryable for
+  `access_denied` and `email_not_verified`.
+- `AppConfig` gains `signUp`, `passwordReset`, `passkeys` and the `magic_link` sign-in method.
+- Management: `batchUsers`, `listUserPasskeys`, `deleteUserPasskey`, invitations
+  (`createInvitation`, `bulkInvitations`, `listInvitations`, `getInvitation`,
+  `revokeInvitation`, `resendInvitation`) and providers (`listProviders`, `getProvider`,
+  `updateProvider`); new `Invitation` and `SocialProvider` classes.
+
 ## 0.9.1 — 2026-12-04
 
 - Published on Packagist (`composer require metanetsoft/foxlogin`); versions come from git tags, so

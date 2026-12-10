@@ -121,4 +121,233 @@ final class FoxLoginAdmin
         $path = '/applications/' . rawurlencode($appId) . '/users/' . rawurlencode($userId);
         return User::fromArray($this->call('GET', $path) ?? []);
     }
+
+    private static function app(string $appId, string $rest): string
+    {
+        return '/applications/' . rawurlencode($appId) . $rest;
+    }
+
+    /**
+     * Several users of an application at once (up to 100 ids, across regions). `notFound` lists
+     * ids no region has; when a region could not be asked, its users are missing,
+     * `regionsUnavailable` names it and `partial` is true.
+     *
+     * @param list<string> $ids
+     * @return array{data: list<User>, notFound: list<string>, regionsUnavailable: list<string>, partial: bool}
+     */
+    public function batchUsers(string $appId, array $ids): array
+    {
+        $r = $this->call('POST', self::app($appId, '/users/batch'), ['ids' => array_values($ids)]) ?? [];
+        $data = is_array($r['data'] ?? null) ? $r['data'] : [];
+        return [
+            'data' => array_values(array_map(static fn (array $u): User => User::fromArray($u), array_filter($data, 'is_array'))),
+            'notFound' => self::strings($r['not_found'] ?? null),
+            'regionsUnavailable' => self::strings($r['regions_unavailable'] ?? null),
+            'partial' => ($r['partial'] ?? false) === true,
+        ];
+    }
+
+    /**
+     * A user's passkeys.
+     *
+     * @return list<array{id: string, name: string, backedUp: bool, createdAt: ?string, lastUsedAt: ?string}>
+     */
+    public function listUserPasskeys(string $appId, string $userId): array
+    {
+        $r = $this->call('GET', self::app($appId, '/users/' . rawurlencode($userId) . '/passkeys')) ?? [];
+        $items = is_array($r['data'] ?? null) ? $r['data'] : [];
+        $out = [];
+        foreach ($items as $p) {
+            if (is_array($p)) {
+                $out[] = [
+                    'id' => (string) ($p['id'] ?? ''),
+                    'name' => (string) ($p['name'] ?? ''),
+                    'backedUp' => ($p['backed_up'] ?? false) === true,
+                    'createdAt' => is_string($p['created_at'] ?? null) ? $p['created_at'] : null,
+                    'lastUsedAt' => is_string($p['last_used_at'] ?? null) ? $p['last_used_at'] : null,
+                ];
+            }
+        }
+        return $out;
+    }
+
+    /** Removes one of a user's passkeys. */
+    public function deleteUserPasskey(string $appId, string $userId, string $passkeyId): void
+    {
+        $this->call('DELETE', self::app($appId, '/users/' . rawurlencode($userId) . '/passkeys/' . rawurlencode($passkeyId)));
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    private static function invitationOptions(array $input): array
+    {
+        $body = [];
+        $map = ['labels' => 'labels', 'redirectUrl' => 'redirect_url', 'expiresInDays' => 'expires_in_days', 'inviterName' => 'inviter_name'];
+        foreach ($map as $in => $wire) {
+            if (isset($input[$in])) {
+                $body[$wire] = $input[$in];
+            }
+        }
+        return $body;
+    }
+
+    /**
+     * Invites one person: Fox Login emails them a link (`fit_…` token) to your page, where
+     * `FoxLogin::acceptInvitation()` creates the account. `409 invitation_exists` or
+     * `email_exists` when the address is already invited or has an account.
+     *
+     * @param array{email: string, country: string, name?: string, profile?: array<string, mixed>, labels?: array<string, string>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
+     */
+    public function createInvitation(string $appId, array $input): Invitation
+    {
+        $body = ['email' => $input['email'], 'country' => $input['country']];
+        if (isset($input['name'])) {
+            $body['name'] = $input['name'];
+        }
+        if (isset($input['profile'])) {
+            $body['profile'] = $input['profile'];
+        }
+        $body += self::invitationOptions($input);
+        return Invitation::fromArray($this->call('POST', self::app($appId, '/invitations'), $body) ?? []);
+    }
+
+    /**
+     * Invites many people with the same country and options. Each address gets its own result
+     * (`status` `created` with `invitation`, or an `error`); `created` and `failed` count them.
+     *
+     * @param array{emails: list<string>, country: string, labels?: array<string, string>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
+     * @return array{data: list<array{email: string, status: string, invitation: ?Invitation, error: ?array{code: string, message: string, details: array<string, mixed>}}>, created: int, failed: int}
+     */
+    public function bulkInvitations(string $appId, array $input): array
+    {
+        $body = ['emails' => array_values($input['emails']), 'country' => $input['country']] + self::invitationOptions($input);
+        $r = $this->call('POST', self::app($appId, '/invitations/bulk'), $body) ?? [];
+        $items = [];
+        foreach (is_array($r['data'] ?? null) ? $r['data'] : [] as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $error = is_array($item['error'] ?? null) ? $item['error'] : null;
+            $items[] = [
+                'email' => (string) ($item['email'] ?? ''),
+                'status' => (string) ($item['status'] ?? ''),
+                'invitation' => is_array($item['invitation'] ?? null) ? Invitation::fromArray($item['invitation']) : null,
+                'error' => $error === null ? null : [
+                    'code' => (string) ($error['code'] ?? ''),
+                    'message' => (string) ($error['message'] ?? ''),
+                    'details' => is_array($error['details'] ?? null) ? $error['details'] : [],
+                ],
+            ];
+        }
+        return ['data' => $items, 'created' => (int) ($r['created'] ?? 0), 'failed' => (int) ($r['failed'] ?? 0)];
+    }
+
+    /**
+     * Invitations of an application, newest first, filtered by `status` (`pending`, `accepted`,
+     * `revoked`, `expired`) and `email`; `nextCursor` pages on.
+     *
+     * @param array{status?: string, email?: string, limit?: int, cursor?: string} $filters
+     * @return array{data: list<Invitation>, nextCursor: ?string, partial: bool, regionsUnavailable: list<string>, counts: array<string, int>}
+     */
+    public function listInvitations(string $appId, array $filters = []): array
+    {
+        $query = [];
+        foreach (['status', 'email', 'limit', 'cursor'] as $k) {
+            if (isset($filters[$k]) && $filters[$k] !== '') {
+                $query[$k] = (string) $filters[$k];
+            }
+        }
+        $path = self::app($appId, '/invitations') . ($query !== [] ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : '');
+        $r = $this->call('GET', $path) ?? [];
+        $data = is_array($r['data'] ?? null) ? $r['data'] : [];
+        $counts = [];
+        foreach (is_array($r['counts'] ?? null) ? $r['counts'] : [] as $k => $v) {
+            $counts[(string) $k] = (int) $v;
+        }
+        return [
+            'data' => array_values(array_map(static fn (array $i): Invitation => Invitation::fromArray($i), array_filter($data, 'is_array'))),
+            'nextCursor' => is_string($r['next_cursor'] ?? null) && $r['next_cursor'] !== '' ? $r['next_cursor'] : null,
+            'partial' => ($r['partial'] ?? false) === true,
+            'regionsUnavailable' => self::strings($r['regions_unavailable'] ?? null),
+            'counts' => $counts,
+        ];
+    }
+
+    public function getInvitation(string $appId, string $invitationId): Invitation
+    {
+        return Invitation::fromArray($this->call('GET', self::app($appId, '/invitations/' . rawurlencode($invitationId))) ?? []);
+    }
+
+    /** Revokes a pending invitation: its link stops working. */
+    public function revokeInvitation(string $appId, string $invitationId): Invitation
+    {
+        return Invitation::fromArray($this->call('POST', self::app($appId, '/invitations/' . rawurlencode($invitationId) . '/revoke')) ?? []);
+    }
+
+    /** Emails a pending invitation again. */
+    public function resendInvitation(string $appId, string $invitationId): Invitation
+    {
+        return Invitation::fromArray($this->call('POST', self::app($appId, '/invitations/' . rawurlencode($invitationId) . '/resend')) ?? []);
+    }
+
+    /**
+     * The application's social sign-in providers (`google`, `microsoft`, `github`, `apple`).
+     * Secrets are never returned; `secretSet` says whether one is stored.
+     *
+     * @return list<SocialProvider>
+     */
+    public function listProviders(string $appId): array
+    {
+        $r = $this->call('GET', self::app($appId, '/providers')) ?? [];
+        $data = is_array($r['data'] ?? null) ? $r['data'] : [];
+        return array_values(array_map(static fn (array $p): SocialProvider => SocialProvider::fromArray($p), array_filter($data, 'is_array')));
+    }
+
+    public function getProvider(string $appId, string $provider): SocialProvider
+    {
+        return SocialProvider::fromArray($this->call('GET', self::app($appId, '/providers/' . rawurlencode($provider))) ?? []);
+    }
+
+    /**
+     * Turns a provider on or off and sets its mode (`platform` uses Fox Login's own app, Google
+     * only; `custom` the application's own client) and credentials. Only the keys you pass are sent. Credentials: `clientId`,
+     * `clientSecret`, and for Apple `servicesId`, `teamId`, `keyId`, `privateKey`. Read secrets
+     * from the environment, e.g. `getenv('GITHUB_CLIENT_SECRET')`; never hard-code them.
+     *
+     * @param array{enabled?: bool, mode?: string, credentials?: array{clientId?: string, clientSecret?: string, servicesId?: string, teamId?: string, keyId?: string, privateKey?: string}} $input
+     */
+    public function updateProvider(string $appId, string $provider, array $input): SocialProvider
+    {
+        $body = [];
+        if (isset($input['enabled'])) {
+            $body['enabled'] = (bool) $input['enabled'];
+        }
+        if (isset($input['mode'])) {
+            $body['mode'] = $input['mode'];
+        }
+        if (isset($input['credentials']) && is_array($input['credentials'])) {
+            $map = [
+                'clientId' => 'client_id', 'clientSecret' => 'client_secret', 'servicesId' => 'services_id',
+                'teamId' => 'team_id', 'keyId' => 'key_id', 'privateKey' => 'private_key',
+            ];
+            $credentials = [];
+            foreach ($map as $in => $wire) {
+                if (isset($input['credentials'][$in])) {
+                    $credentials[$wire] = (string) $input['credentials'][$in];
+                }
+            }
+            $body['credentials'] = $credentials;
+        }
+        return SocialProvider::fromArray($this->call('PUT', self::app($appId, '/providers/' . rawurlencode($provider)), $body) ?? []);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function strings(mixed $value): array
+    {
+        return is_array($value) ? array_values(array_map('strval', array_filter($value, 'is_string'))) : [];
+    }
 }

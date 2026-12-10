@@ -11,6 +11,12 @@ sessions) and server-side token verification + management API.
 composer require metanetsoft/foxlogin
 ```
 
+Pre-release 0.10.0-beta.1 (SDK contract 0.10), once the `v0.10.0-beta.1` tag is published:
+
+```bash
+composer require metanetsoft/foxlogin:0.10.0-beta.1
+```
+
 Requires PHP >= 8.1 with the `sodium` extension (bundled with PHP by default; verify with
 `php -m | grep sodium`).
 
@@ -202,6 +208,146 @@ $fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]); // o
 Both need a signed-in user (`signed_out`, 401, otherwise) and update the stored user. Errors:
 `field_not_editable`, `missing_field`, `invalid_field` (400) and `field_taken` (409).
 
+### Sign-up in steps
+
+When the application signs up in steps (`$fox->getAppConfig()->signUp['mode'] === 'steps'`), the
+email is confirmed before the password is chosen:
+
+```php
+$fox->startSignUp(['email' => $email, 'country' => 'TR']);   // always ['status' => 'verification_sent']
+$fox->checkSignUpCode(['email' => $email, 'code' => $code]); // optional: ['status' => 'code_valid']
+$r = $fox->completeSignUp([
+    'email' => $email, 'code' => $code, 'password' => $password,
+    'name' => 'Ayşe', 'profile' => ['username' => 'ayse'],
+]); // like signIn()
+```
+
+The address goes to the region of `country` (one `wrong_region` answer is followed).
+
+### Password reset by link
+
+When `getAppConfig()->passwordReset['method'] === 'link'`, the email carries a link to your page
+with a `prt_…` token instead of a code:
+
+```php
+$fox->startPasswordReset(['email' => $email, 'redirectUrl' => 'https://your.app/reset']); // link_sent
+// https://your.app/reset?token=prt_…
+$fox->checkPasswordResetLink(['token' => $_GET['token']]);                   // ['status' => 'valid']
+$r = $fox->confirmPasswordResetLink(['token' => $_GET['token'], 'password' => $new]); // signs in
+```
+
+### Confirm it is you (step-up)
+
+Your backend can ask for a recent sign-in before a sensitive action
+(`TokenVerifier::requireFreshAuth()`, below). When it answers `step_up_required`:
+
+```php
+$fox->stepUp(['password' => $password]); // or ['code' => $totpOrSmsCode] for factor "mfa"
+// ['authTime' => …, 'amr' => ['pwd'], 'mfa' => false]; the access token is replaced, the
+// refresh token stays. Send the request again.
+```
+
+### Invitations
+
+Your backend invites people (`FoxLoginAdmin::createInvitation()`); the email links to your page
+with a `fit_…` token:
+
+```php
+$invite = $fox->lookupInvitation(['token' => $_GET['token']]);
+// $invite['email'], $invite['application']['name'], $invite['password']['required'],
+// $invite['userFields'], $invite['inviterName'] …
+$r = $fox->acceptInvitation(['token' => $_GET['token'], 'password' => $password, 'name' => 'Ayşe']);
+```
+
+### Microsoft, GitHub and Apple
+
+```php
+header('Location: ' . $fox->oauthSignInUrl([
+    'provider' => 'github',                     // google, microsoft, github or apple
+    'redirectUri' => 'https://your.app/auth/callback',
+    'state' => $_SESSION['fox_state'],
+]));
+// The return is handled by handleRedirect() exactly like Google.
+```
+
+Any other provider throws `invalid_provider` (status 0) before anything is built. A return with
+`fox_error` throws with that code and the message "The sign-in did not finish (…)."; it is not
+retryable for `access_denied` and `email_not_verified`.
+
+### Magic links
+
+```php
+$fox->sendMagicLink(['email' => $email, 'redirectUri' => 'https://your.app/auth/callback']); // link_sent
+// On https://your.app/auth/callback?fox_magic=…&fox_region=…
+$r = $fox->handleRedirect($_GET); // signs in; no state check (the link may open in another browser)
+```
+
+### Two-factor by SMS
+
+```php
+// Sign-in that returned mfa_required with 'sms' in $r['factors']:
+$fox->sendMfaSmsCode(['mfaToken' => $r['mfaToken']]);
+$fox->verifyMfa(['mfaToken' => $r['mfaToken'], 'code' => $code, 'factor' => 'sms']);
+
+// The signed-in user turns it on (or with 'mfaToken' during mfa_setup_required):
+$fox->setupSmsMfa(['phone' => '+905321234567']);       // texts a code
+$fox->enableSmsMfa(['code' => $code]);                 // ['phone' => '+905321234567', 'user' => null]
+$fox->sendSmsMfaCode();                                // a code for removeSmsMfa() or stepUp()
+$fox->removeSmsMfa(['code' => $code]);
+```
+
+`mfa_required` and `mfa_setup_required` carry `factors` (`totp`, `sms`, `passkey`, `recovery`)
+when the server sends them.
+
+### Passkeys
+
+PHP runs on your server, so the browser runs the WebAuthn prompt: pass it `options`
+(`navigator.credentials.create({ publicKey: options })` or `.get(...)`) and post
+`credential.toJSON()` back. The credential is accepted as an array or a JSON string.
+
+```php
+// The signed-in user adds a passkey.
+$c = $fox->startPasskeyRegistration();      // ['passkeyToken' => …, 'options' => […], 'expiresIn' => 300]
+$pk = $fox->finishPasskeyRegistration(['passkeyToken' => $c['passkeyToken'], 'credential' => $json, 'name' => 'iPhone']);
+$fox->listPasskeys();                       // [['id' => …, 'name' => …, 'backedUp' => …, 'createdAt' => …, 'lastUsedAt' => …]]
+$fox->renamePasskey(['id' => $pk['id'], 'name' => 'Work phone']);
+$fox->deletePasskey(['id' => $pk['id']]);
+
+// Sign in with a passkey, no email typed:
+$c = $fox->startPasskeySignIn();
+$r = $fox->finishPasskeySignIn(['passkeyToken' => $c['passkeyToken'], 'credential' => $json]);
+
+// A passkey as the second factor ('passkey' in $r['factors']):
+$c = $fox->startPasskeyMfa(['mfaToken' => $r['mfaToken']]);
+$fox->finishPasskeyMfa(['mfaToken' => $r['mfaToken'], 'passkeyToken' => $c['passkeyToken'], 'credential' => $json]);
+```
+
+### Hosted pages
+
+Fox Login can host the sign-in, sign-up and reset pages; your app gets a code back (PKCE S256
+and state):
+
+```php
+$pkce = FoxLogin::createPkce();
+$_SESSION['fox_hosted'] = ['state' => bin2hex(random_bytes(16)), 'codeVerifier' => $pkce['verifier'],
+    'redirectUri' => 'https://your.app/auth/hosted'];
+header('Location: ' . $fox->hostedSignInUrl([
+    'redirectUri' => 'https://your.app/auth/hosted',
+    'state' => $_SESSION['fox_hosted']['state'],
+    'codeChallenge' => $pkce['challenge'],
+    'page' => 'sign-in',                        // sign-in, sign-up or reset-password
+    'locale' => 'tr',                           // en, tr or de
+]));
+
+// https://your.app/auth/hosted?code=…&state=…&fox_region=…
+$r = $fox->handleHostedRedirect($_GET, $_SESSION['fox_hosted']); // invalid_state on a mismatch
+// Sign out on the hosted page too:
+header('Location: ' . $fox->hostedSignOutUrl(['redirectUri' => 'https://your.app/']));
+```
+
+The code is exchanged at the region the page returned (`fox_region`), with
+`POST /v1/client/hosted/token`.
+
 ## Server quick start (your backend — verify tokens, manage users)
 
 ```php
@@ -212,7 +358,7 @@ try {
     $claims = TokenVerifier::verifyToken($bearerToken, ['applicationId' => 'app_123']);
     // $claims->sub is the user id, $claims->rgn the region, $claims->labels custom labels.
 } catch (FoxLoginError $e) {
-    // $e->getErrorCode(): 'invalid_token' | 'wrong_application', $e->getStatus() === 401
+    // $e->getErrorCode(): 'invalid_token' | 'wrong_application' (401) | 'jwks_fetch_failed'
 }
 ```
 
@@ -235,6 +381,67 @@ $app = $org->createApplication(['name' => 'My App', 'region' => 'EU']);
 ```
 
 Keep both keys on your server. Never ship them to a browser or app.
+
+### Token algorithms (SDK contract 0.10)
+
+Fox Login signs each application's tokens with EdDSA (Ed25519) or ML-DSA-44 (FIPS 204, JWK
+`kty: "AKP"`, RFC 9964); the JWKS can hold several keys. The verifier picks the key by `kid`,
+requires the token's `alg` to be that key's algorithm, refuses tokens without `kid` and with
+`crit` or `b64`, checks `iss`, `exp` (60 s leeway), `nbf` and `sub`, and caches the key set for an
+hour (an unknown `kid` refetches it at most every 30 s). A failing JWKS endpoint throws
+`jwks_fetch_failed`.
+
+- Pin the application's algorithm (`FoxLoginAdmin::getApplication()->tokenAlg`) so a token signed
+  with another algorithm is refused:
+
+  ```php
+  $claims = TokenVerifier::verifyToken($token, ['applicationId' => 'app_123', 'algorithm' => 'EdDSA']);
+  ```
+
+  Any value other than `EdDSA` or `ML-DSA-44` throws `invalid_option` (status 0).
+- **ML-DSA-44 is not available in PHP.** There is no maintained PHP implementation, so this SDK
+  does not verify ML-DSA-44 tokens itself: it fails closed with `invalid_token` ("ML-DSA-44 is not
+  available in the PHP SDK …"). Keep applications verified with PHP on EdDSA, or verify ML-DSA
+  tokens with an SDK that supports them (JavaScript, Go, Rust, .NET, Java).
+
+### Require a recent sign-in
+
+Tokens carry `amr`, `authTime`, `mfa`, `mfaTime`, `email` and `emailVerified`:
+
+```php
+$claims = TokenVerifier::verifyToken($token, ['applicationId' => 'app_123']);
+TokenVerifier::requireFreshAuth($claims, ['maxAge' => 300]);               // signed in within 5 min
+TokenVerifier::requireFreshAuth($claims, ['mfa' => true, 'mfaMaxAge' => 300]); // fresh 2FA
+// Otherwise FoxLoginError step_up_required (403), getDetails()['factor'] 'password' or 'mfa':
+// return it to the client, which calls $fox->stepUp() and tries again.
+```
+
+### Users, invitations and providers
+
+```php
+$batch = $admin->batchUsers('app_...', ['usr_eu_1', 'usr_tr_2']);  // data, notFound, regionsUnavailable, partial
+$admin->listUserPasskeys('app_...', 'usr_eu_1');
+$admin->deleteUserPasskey('app_...', 'usr_eu_1', 'pk_...');
+
+$inv = $admin->createInvitation('app_...', [
+    'email' => 'ayse@anka.com.tr', 'country' => 'TR', 'name' => 'Ayşe',
+    'labels' => ['role' => 'admin'], 'redirectUrl' => 'https://your.app/join', 'expiresInDays' => 7,
+]);
+$admin->bulkInvitations('app_...', ['emails' => [...], 'country' => 'TR']); // per-address results
+$page = $admin->listInvitations('app_...', ['status' => 'pending', 'limit' => 50]); // nextCursor, counts
+$admin->resendInvitation('app_...', $inv->id);
+$admin->revokeInvitation('app_...', $inv->id);
+
+$admin->listProviders('app_...');           // google, microsoft, github, apple; secrets never returned
+$admin->updateProvider('app_...', 'github', [
+    'enabled' => true,
+    'mode' => 'custom',                     // 'platform' (Fox Login's app) is Google only
+    'credentials' => [
+        'clientId' => getenv('GITHUB_CLIENT_ID'),
+        'clientSecret' => getenv('GITHUB_CLIENT_SECRET'),
+    ],
+]);
+```
 
 ### Laravel middleware
 

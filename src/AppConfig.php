@@ -14,9 +14,13 @@ final class AppConfig
         public readonly string $id,
         public readonly string $name,
         public readonly string $region,
-        /** @var array{password: bool, email_code: bool} */
+        /** @var array{password: bool, email_code: bool, magic_link?: bool} */
         public readonly array $signIn,
-        /** @var array{google: array{enabled: bool}} */
+        /**
+         * `google`, and since 0.10 `microsoft`, `github`, `apple` (each `['enabled' => bool]`).
+         *
+         * @var array<string, array{enabled: bool}>
+         */
         public readonly array $providers,
         /**
          * Built-in fields keyed by name (`mode` is `off`, `optional` or `required`) and custom
@@ -35,7 +39,27 @@ final class AppConfig
          *
          * @var array{hosts: array<string, string>, countries: array<string, string>, default: string}|null
          */
-        public readonly ?array $regions = null
+        public readonly ?array $regions = null,
+        /**
+         * How people join: `['mode' => 'public']`, or `invitation_only` (hide the sign-up form;
+         * people join with `FoxLogin::acceptInvitation()`). `null` from older servers.
+         *
+         * @var array{mode: string}|null
+         */
+        public readonly ?array $signUp = null,
+        /**
+         * How a password reset works: `['method' => 'code']`, or `link` (the email links to your
+         * page with a `prt_…` token). `null` from older servers.
+         *
+         * @var array{method: string}|null
+         */
+        public readonly ?array $passwordReset = null,
+        /**
+         * Whether passkeys are on, and the WebAuthn relying party id. `null` from older servers.
+         *
+         * @var array{enabled: bool, rp_id: ?string}|null
+         */
+        public readonly ?array $passkeys = null
     ) {
     }
 
@@ -63,6 +87,14 @@ final class AppConfig
                     'hosts' => is_array($data['regions']['hosts'] ?? null) ? $data['regions']['hosts'] : [],
                     'countries' => is_array($data['regions']['countries'] ?? null) ? $data['regions']['countries'] : [],
                     'default' => (string) ($data['regions']['default'] ?? 'EU'),
+                ]
+                : null,
+            is_array($data['sign_up'] ?? null) ? ['mode' => (string) ($data['sign_up']['mode'] ?? 'public')] : null,
+            is_array($data['password_reset'] ?? null) ? ['method' => (string) ($data['password_reset']['method'] ?? 'code')] : null,
+            is_array($data['passkeys'] ?? null)
+                ? [
+                    'enabled' => ($data['passkeys']['enabled'] ?? false) === true,
+                    'rp_id' => is_string($data['passkeys']['rp_id'] ?? null) ? $data['passkeys']['rp_id'] : null,
                 ]
                 : null
         );
