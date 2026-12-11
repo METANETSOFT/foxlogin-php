@@ -47,16 +47,20 @@ final class FoxLogin
     private string $storageKey;
 
     /**
-     * `host` is the host of the user's region: refresh, sign-out and profile calls go there.
+     * `host` is a host a region named for this account with `409 wrong_region` (`host_region` is
+     * set then). Without `host_region` it is the host the sign-in went to, kept by older versions
+     * and not used: calls after sign-in go to the host of the account's region.
      *
      * `session_id` is null in sessions stored before 0.10.0.
      *
-     * @var array{host: ?string, user: User, refresh_token: string, access_token: string, expires_at: int, session_id: ?string}|null
+     * @var array{host: ?string, host_region: ?string, user: User, refresh_token: string, access_token: string, expires_at: int, session_id: ?string}|null
      */
     private ?array $session = null;
 
     /** @var array<string, string> Region (upper case) -> host, from the `regionHosts` option. */
     private array $hostOverrides = [];
+    /** The region of the publishable key (`EU` for `pk_live_eu_…`), or `''`. */
+    private string $entryRegion = '';
     private ?AppConfig $config = null;
     /** @var array<string, string> Email (lower case) -> host of its region (from sign-up or locate). */
     private array $emailHosts = [];
@@ -98,6 +102,9 @@ final class FoxLogin
         foreach ($options['regionHosts'] ?? [] as $region => $host) {
             $this->hostOverrides[strtoupper((string) $region)] = rtrim((string) $host, '/');
         }
+        if (preg_match('/^pk_(?:live|test)_([a-z]{2})_/', $this->key, $m) === 1) {
+            $this->entryRegion = strtoupper($m[1]);
+        }
 
         $this->load();
     }
@@ -115,6 +122,8 @@ final class FoxLogin
         }
         $this->session = [
             'host' => isset($decoded['host']) && is_string($decoded['host']) ? $decoded['host'] : null,
+            'host_region' => isset($decoded['host_region']) && is_string($decoded['host_region']) && $decoded['host_region'] !== ''
+                ? $decoded['host_region'] : null,
             'user' => User::fromArray($decoded['user']),
             'refresh_token' => (string) $decoded['refresh_token'],
             'access_token' => (string) $decoded['access_token'],
@@ -231,20 +240,101 @@ final class FoxLogin
         return $host;
     }
 
-    /** Host of the signed-in user's region (the entry host when signed out). */
+    /**
+     * Host of the region the signed-in account lives in: every call after sign-in (refresh,
+     * sign-out, profile, password, sessions, MFA, step-up, passkeys, SMS) goes there, whichever
+     * host the sign-in went to. A host learned from `409 wrong_region` wins. The entry host when
+     * signed out.
+     */
     private function sessionHost(): string
     {
         $session = $this->session;
         if ($session === null) {
             return $this->baseUrl;
         }
-        return $session['host'] ?? $this->hostOf($session['user']->region);
+        if ($session['host'] !== null && $session['host_region'] !== null) {
+            return $session['host'];
+        }
+        $region = $this->accountRegion($session['user'], $session['access_token']);
+        if ($region === null) {
+            return $session['host'] ?? $this->baseUrl;
+        }
+        if (isset($this->hostOverrides[$region])) {
+            return $this->hostOverrides[$region];
+        }
+        // The entry region's host is baseUrl (tests and self-hosting may override it).
+        if ($region === $this->entryRegion) {
+            return $this->baseUrl;
+        }
+        return $this->hostOf($region);
+    }
+
+    /**
+     * The host of the region the signed-in user's account lives in (the entry host when signed
+     * out). For your own calls to the end-user API with `getToken()`.
+     */
+    public function accountHost(): string
+    {
+        return $this->sessionHost();
+    }
+
+    /**
+     * The region the signed-in account lives in: the user's `region`, else the `rgn` claim of the
+     * access token, else the region in the user id (`usr_tr_…`). Null when none names one.
+     */
+    private function accountRegion(User $user, string $accessToken): ?string
+    {
+        if (trim($user->region) !== '') {
+            return strtoupper($user->region);
+        }
+        $parts = explode('.', $accessToken);
+        if (count($parts) >= 2) {
+            $json = base64_decode(strtr($parts[1], '-_', '+/'), true);
+            $claims = is_string($json) ? json_decode($json, true) : null;
+            $rgn = is_array($claims) ? ($claims['rgn'] ?? null) : null;
+            if (is_string($rgn) && trim($rgn) !== '') {
+                return strtoupper($rgn);
+            }
+        }
+        return preg_match('/^usr_([a-z]{2})_/', $user->id, $m) === 1 ? strtoupper($m[1]) : null;
+    }
+
+    /**
+     * A call after sign-in at the account's host (`$token` null sends no Authorization); follows
+     * one `409 wrong_region` and remembers the host it names.
+     *
+     * @param array<string, mixed>|null $body
+     * @return array<string, mixed>|null
+     */
+    private function atAccountHost(string $method, string $path, ?array $body, ?string $token): ?array
+    {
+        $headers = ['X-Fox-Publishable-Key' => $this->key];
+        if ($token !== null) {
+            $headers['Authorization'] = 'Bearer ' . $token;
+        }
+        try {
+            return $this->http->request($method, $this->sessionHost() . $path, $headers, $body);
+        } catch (FoxLoginError $e) {
+            $next = $this->wrongRegionHost($e);
+            if ($next === null) {
+                throw $e;
+            }
+            if ($this->session !== null) {
+                $region = strtoupper((string) ($e->getDetails()['region'] ?? ''));
+                $this->session['host'] = $next;
+                $this->session['host_region'] = $region !== '' ? $region : '?';
+                $this->persist();
+            }
+            return $this->http->request($method, $next . $path, $headers, $body);
+        }
     }
 
     private function save(User $user, TokenPair $tokens, ?string $host = null): void
     {
         $this->session = [
             'host' => $host ?? ($this->session['host'] ?? null),
+            // A new sign-in (host given) drops a host learned from wrong_region.
+            'host_region' => $host === null ? ($this->session['host_region'] ?? null) : null,
             'user' => $user,
             'refresh_token' => $tokens->refreshToken,
             'access_token' => $tokens->accessToken,
@@ -263,6 +353,7 @@ final class FoxLogin
         }
         $this->storage->set($this->storageKey, json_encode([
             'host' => $session['host'],
+            'host_region' => $session['host_region'],
             'user' => $session['user']->toArray(),
             'refresh_token' => $session['refresh_token'],
             'access_token' => $session['access_token'],
@@ -560,12 +651,7 @@ final class FoxLogin
         if ($token === null) {
             throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
         }
-        return $this->http->request(
-            'POST',
-            $this->sessionHost() . $path,
-            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $token],
-            $body
-        );
+        return $this->atAccountHost('POST', $path, $body, $token);
     }
 
     /**
@@ -846,7 +932,7 @@ final class FoxLogin
             return null;
         }
         try {
-            $data = $this->post('/v1/client/token', ['refresh_token' => $session['refresh_token']], $this->sessionHost()) ?? [];
+            $data = $this->atAccountHost('POST', '/v1/client/token', ['refresh_token' => $session['refresh_token']], null) ?? [];
             $tokens = TokenPair::fromArray($data);
             $this->save($session['user'], $tokens);
             return $tokens->accessToken;
@@ -901,12 +987,7 @@ final class FoxLogin
         if ($token === null) {
             throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
         }
-        $data = $this->http->request(
-            $method,
-            $this->sessionHost() . '/v1/client/profile',
-            ['Authorization' => 'Bearer ' . $token],
-            $body
-        ) ?? [];
+        $data = $this->atAccountHost($method, '/v1/client/profile', $body, $token) ?? [];
         $user = User::fromArray($data);
         if ($this->session !== null) {
             $this->session['user'] = $user;
@@ -968,12 +1049,7 @@ final class FoxLogin
         if ($token === null) {
             throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
         }
-        return $this->http->request(
-            $method,
-            $this->sessionHost() . $path,
-            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $token],
-            $body
-        );
+        return $this->atAccountHost($method, $path, $body, $token);
     }
 
     // ---- Sign-up in steps (SDK contract 0.10) ----
