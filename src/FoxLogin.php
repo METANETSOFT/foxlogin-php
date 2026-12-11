@@ -1118,7 +1118,7 @@ final class FoxLogin
      * `wrong_region` answer).
      *
      * @param array{token: string} $input
-     * @return array{status: string, application: array{id: string, name: string}, email: string, country: ?string, name: ?string, profile: array<string, mixed>, inviterName: ?string, labels: array<string, string>, redirectUrl: ?string, expiresAt: ?string, password: array{allowed: bool, required: bool}, userFields: array<string, mixed>}
+     * @return array{status: string, application: array{id: string, name: string}, email: string, country: ?string, name: ?string, profile: array<string, mixed>, inviterName: ?string, labels: array<string, string|list<string>>, redirectUrl: ?string, expiresAt: ?string, password: array{allowed: bool, required: bool}, userFields: array<string, mixed>}
      */
     public function lookupInvitation(array $input): array
     {

@@ -33,6 +33,13 @@ Pre-release for SDK contract 0.10. Versions come from git tags: the owner tags `
   (`createInvitation`, `bulkInvitations`, `listInvitations`, `getInvitation`,
   `revokeInvitation`, `resendInvitation`) and providers (`listProviders`, `getProvider`,
   `updateProvider`); new `Invitation` and `SocialProvider` classes.
+- **Labels are a string or a list of strings.** `User::$labels`, `Invitation::$labels`,
+  `SessionClaims::$labels`, the `labels` of `lookupInvitation()` and the `labels` input of
+  `createUser`, `createInvitation` and `bulkInvitations` are documented as
+  `array<string, string|list<string>>` (they said `array<string, string>`). The server sends a
+  list for a label group with `selection: multiple`. Documentation types only: the values were
+  always passed through as received. A static analyser now asks for an `is_string()` check
+  before a label is used as a string.
 
 ## 0.9.1 — 2026-12-04
 

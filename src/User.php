@@ -14,7 +14,11 @@ final class User
         public readonly ?string $name,
         public readonly string $country,
         public readonly string $status,
-        /** @var array<string, string> */
+        /**
+         * Each value is a string or a list of strings.
+         *
+         * @var array<string, string|list<string>>
+         */
         public readonly array $labels,
         public readonly string $createdAt,
         public readonly ?string $lastSignInAt,

@@ -94,11 +94,14 @@ final class FoxLoginAdmin
     }
 
     /**
+     * Creates a user. A label value is a string or a list of strings
+     * (`['store' => 'kadikoy', 'roles' => ['owner', 'staff']]`).
+     *
      * @param array{
      *   email: string,
      *   country: string,
      *   name?: string,
-     *   labels?: array<string, string>,
+     *   labels?: array<string, string|list<string>>,
      *   password?: string,
      *   emailVerified?: bool
      * } $input
@@ -198,7 +201,7 @@ final class FoxLoginAdmin
      * `FoxLogin::acceptInvitation()` creates the account. `409 invitation_exists` or
      * `email_exists` when the address is already invited or has an account.
      *
-     * @param array{email: string, country: string, name?: string, profile?: array<string, mixed>, labels?: array<string, string>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
+     * @param array{email: string, country: string, name?: string, profile?: array<string, mixed>, labels?: array<string, string|list<string>>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
      */
     public function createInvitation(string $appId, array $input): Invitation
     {
@@ -217,7 +220,7 @@ final class FoxLoginAdmin
      * Invites many people with the same country and options. Each address gets its own result
      * (`status` `created` with `invitation`, or an `error`); `created` and `failed` count them.
      *
-     * @param array{emails: list<string>, country: string, labels?: array<string, string>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
+     * @param array{emails: list<string>, country: string, labels?: array<string, string|list<string>>, redirectUrl?: string, expiresInDays?: int, inviterName?: string} $input
      * @return array{data: list<array{email: string, status: string, invitation: ?Invitation, error: ?array{code: string, message: string, details: array<string, mixed>}}>, created: int, failed: int}
      */
     public function bulkInvitations(string $appId, array $input): array

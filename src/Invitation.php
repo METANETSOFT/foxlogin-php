@@ -13,7 +13,11 @@ final class Invitation
         public readonly string $email,
         public readonly string $country,
         public readonly ?string $name,
-        /** @var array<string, string> */
+        /**
+         * Each value is a string or a list of strings.
+         *
+         * @var array<string, string|list<string>>
+         */
         public readonly array $labels,
         /** @var array<string, mixed> */
         public readonly array $profile,

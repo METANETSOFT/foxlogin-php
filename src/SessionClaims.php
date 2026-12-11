@@ -13,7 +13,11 @@ final class SessionClaims
         public readonly string $rgn,
         public readonly string $app,
         public readonly string $sid,
-        /** @var array<string, string> */
+        /**
+         * Each value is a string or a list of strings.
+         *
+         * @var array<string, string|list<string>>
+         */
         public readonly array $labels,
         public readonly int $iat,
         public readonly int $exp,
