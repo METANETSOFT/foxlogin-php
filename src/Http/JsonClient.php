@@ -16,19 +16,35 @@ use GuzzleHttp\Exception\RequestException;
 final class JsonClient
 {
     private ClientInterface $http;
+    /** @var (\Closure(string, string): array{0: string, 1: string})|null */
+    private ?\Closure $route;
 
-    public function __construct(ClientInterface $http)
+    /**
+     * @param (\Closure(string, string): array{0: string, 1: string})|null $route maps a typed
+     *   method's (method, URL) to where the discovery document sends it
+     */
+    public function __construct(ClientInterface $http, ?\Closure $route = null)
     {
         $this->http = $http;
+        $this->route = $route;
+    }
+
+    public function guzzle(): ClientInterface
+    {
+        return $this->http;
     }
 
     /**
      * @param array<string, string> $headers
      * @param array<string, mixed>|null $body
+     * @param bool $typed false for a URL already taken from the discovery document
      * @return array<string, mixed>|null
      */
-    public function request(string $method, string $url, array $headers, ?array $body = null): ?array
+    public function request(string $method, string $url, array $headers, ?array $body = null, bool $typed = true): ?array
     {
+        if ($typed && $this->route !== null) {
+            [$method, $url] = ($this->route)($method, $url);
+        }
         $options = [
             'headers' => array_merge(['Accept' => 'application/json'], $headers),
             'http_errors' => false,

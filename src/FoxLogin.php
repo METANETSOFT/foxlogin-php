@@ -40,7 +40,11 @@ final class FoxLogin
         return $m[1];
     }
 
+    /** The publishable key's region host: `baseUrl` when set, else the built-in one. */
     public readonly string $baseUrl;
+    /** The `baseUrl` option, or null. */
+    private ?string $explicitBase = null;
+    private Discovery $discovery;
     private string $key;
     private SessionStorage $storage;
     private JsonClient $http;
@@ -81,11 +85,16 @@ final class FoxLogin
      *   publishableKey: string,
      *   baseUrl?: string,
      *   regionHosts?: array<string, string>,
+     *   discoveryUrl?: string,
+     *   allowedHosts?: array<int, string>,
      *   storage?: SessionStorage,
      *   httpClient?: ClientInterface
      * } $options `baseUrl` overrides the entry region host and `regionHosts` the host of each
      *   region, e.g. `['EU' => 'http://localhost:8081', 'TR' => 'http://localhost:8082']`
-     *   (tests, self-hosting).
+     *   (tests, self-hosting). The discovery document is read from `discoveryUrl`, else
+     *   `baseUrl`, else the publishable key's region host; `allowedHosts`
+     *   (`['auth.example.com', 'http://localhost:8081']`) lets it name hosts outside
+     *   foxlogin.app.
      */
     public function __construct(array $options)
     {
@@ -94,10 +103,22 @@ final class FoxLogin
         }
 
         $this->key = $options['publishableKey'];
-        $base = $options['baseUrl'] ?? ('https://' . self::regionFromPublishableKey($this->key) . '.auth.foxlogin.app');
-        $this->baseUrl = rtrim($base, '/');
+        if (isset($options['baseUrl']) && $options['baseUrl'] !== '') {
+            $this->explicitBase = rtrim($options['baseUrl'], '/');
+        }
+        $this->baseUrl = $this->explicitBase ?? Discovery::builtinRegionHost(self::regionFromPublishableKey($this->key));
         $this->storage = $options['storage'] ?? new MemoryStorage();
-        $this->http = new JsonClient($options['httpClient'] ?? new Client());
+        $guzzle = $options['httpClient'] ?? new Client();
+        $this->discovery = new Discovery(
+            $options['discoveryUrl'] ?? $this->baseUrl,
+            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            $guzzle,
+            $this->storage
+        );
+        $this->http = new JsonClient(
+            $guzzle,
+            fn (string $method, string $url): array => Discovery::relocate($this->discovery->get(), $method, $url)
+        );
         $this->storageKey = 'foxlogin:' . substr($this->key, 0, 24);
         foreach ($options['regionHosts'] ?? [] as $region => $host) {
             $this->hostOverrides[strtoupper((string) $region)] = rtrim((string) $host, '/');
@@ -140,22 +161,110 @@ final class FoxLogin
     {
         return $this->http->request(
             'POST',
-            ($host ?? $this->baseUrl) . $path,
+            ($host ?? $this->entryHost()) . $path,
             ['X-Fox-Publishable-Key' => $this->key],
             $body
         );
     }
 
-    /** Host of a region: an override, the application's map, or `https://<region>.auth.foxlogin.app`. */
+    /**
+     * Host of a region: an override (`regionHosts`; `baseUrl` for the publishable key's region),
+     * the discovery document, the application's map, or `https://<region>.auth.foxlogin.app`.
+     */
     private function hostOf(string $region): string
     {
         $r = strtoupper($region);
         if (isset($this->hostOverrides[$r])) {
             return $this->hostOverrides[$r];
         }
+        if ($r === $this->entryRegion && $this->explicitBase !== null) {
+            return $this->explicitBase;
+        }
+        $host = $this->discovery->get()['regions'][$r]['host'] ?? null;
+        if (is_string($host) && $host !== '') {
+            return $host;
+        }
+        if ($r === $this->entryRegion) {
+            // The application's map is read from this host: it cannot name it.
+            return Discovery::builtinRegionHost($r);
+        }
         $config = $this->appConfigOrNull();
         $host = $config?->regions['hosts'][$r] ?? null;
-        return is_string($host) && $host !== '' ? rtrim($host, '/') : 'https://' . strtolower($r) . '.auth.foxlogin.app';
+        return is_string($host) && $host !== '' ? rtrim($host, '/') : Discovery::builtinRegionHost($r);
+    }
+
+    /** The publishable key's region host (or `baseUrl`). */
+    private function entryHost(): string
+    {
+        return $this->entryRegion !== '' ? $this->hostOf($this->entryRegion) : $this->baseUrl;
+    }
+
+    /**
+     * The discovery document in use: which regions exist, their hosts and every operation's
+     * method, path and kind of server. Read on first use and kept for its `max-age`; the
+     * built-in hosts and paths when Fox Login could not be reached.
+     *
+     * @return array<string, mixed>
+     */
+    public function getDiscovery(): array
+    {
+        return $this->discovery->get();
+    }
+
+    /**
+     * Sends any end-user operation of the discovery document by its name (`operationId` in the
+     * API reference), also one newer than this package. `{name}` placeholders of its path come
+     * from `params` (URL-encoded). It goes to `region`'s host, else the signed-in account's
+     * region (with the access token as Bearer, following one `409 wrong_region`), else the
+     * publishable key's. A Management API operation throws `wrong_server`.
+     *
+     * ```php
+     * $sessions = $fox->request('client.sessions.list');
+     * ```
+     *
+     * @param array{params?: array<string, scalar|null>, query?: array<string, mixed>, body?: array<string, mixed>|null, region?: string} $options
+     * @return array<string, mixed>|null
+     */
+    public function request(string $operation, array $options = []): ?array
+    {
+        $op = Discovery::operation($this->discovery->get(), $operation);
+        if ($op['server'] !== 'region') {
+            throw new FoxLoginError(0, 'wrong_server', "\"{$operation}\" is not an end-user API operation (server \"{$op['server']}\").", false, null, null, ['server' => $op['server']]);
+        }
+        $path = Discovery::fillPath($op, $options['params'] ?? [], $options['query'] ?? []);
+        $body = $options['body'] ?? null;
+        $headers = ['X-Fox-Publishable-Key' => $this->key];
+        $region = $options['region'] ?? null;
+        if (is_string($region) && $region !== '') {
+            return $this->http->request($op['method'], $this->hostOf($region) . $path, $headers, $body, false);
+        }
+        $token = $this->getToken();
+        if ($token === null) {
+            return $this->http->request($op['method'], $this->entryHost() . $path, $headers, $body, false);
+        }
+        return $this->atAccountHost($op['method'], $path, $body, $token, false);
+    }
+
+    /**
+     * The URL of an operation the browser opens (`hosted` operations such as `hosted.sign_in`
+     * or `oauth.start`): at `region`'s host, else the signed-in account's, else the
+     * publishable key's.
+     *
+     * @param array{params?: array<string, scalar|null>, query?: array<string, mixed>, region?: string} $options
+     */
+    public function operationUrl(string $operation, array $options = []): string
+    {
+        $op = Discovery::operation($this->discovery->get(), $operation);
+        $path = Discovery::fillPath($op, $options['params'] ?? [], $options['query'] ?? []);
+        $region = $options['region'] ?? null;
+        $host = is_string($region) && $region !== '' ? $this->hostOf($region) : $this->sessionHost();
+        return $host . $path;
+    }
+
+    /** A URL a builder made with a built-in path, with the document's path. */
+    private function pageUrl(string $url): string
+    {
+        return Discovery::relocate($this->discovery->get(), 'GET', $url)[1];
     }
 
     private function appConfigOrNull(): ?AppConfig
@@ -205,12 +314,12 @@ final class FoxLogin
             if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
                 throw $e;
             }
-            return $this->baseUrl; // older servers: single region
+            return $this->entryHost(); // older servers: single region
         }
         $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
         $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
         if ($host === '') {
-            return $this->baseUrl;
+            return $this->entryHost();
         }
         $this->emailHosts[$k] = $host;
         return $host;
@@ -229,12 +338,12 @@ final class FoxLogin
             if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
                 throw $e;
             }
-            return $this->baseUrl; // older servers: single region
+            return $this->entryHost(); // older servers: single region
         }
         $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
         $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
         if ($host === '') {
-            return $this->baseUrl;
+            return $this->entryHost();
         }
         $this->emailHosts[$k] = $host;
         return $host;
@@ -250,21 +359,14 @@ final class FoxLogin
     {
         $session = $this->session;
         if ($session === null) {
-            return $this->baseUrl;
+            return $this->entryHost();
         }
         if ($session['host'] !== null && $session['host_region'] !== null) {
             return $session['host'];
         }
         $region = $this->accountRegion($session['user'], $session['access_token']);
         if ($region === null) {
-            return $session['host'] ?? $this->baseUrl;
-        }
-        if (isset($this->hostOverrides[$region])) {
-            return $this->hostOverrides[$region];
-        }
-        // The entry region's host is baseUrl (tests and self-hosting may override it).
-        if ($region === $this->entryRegion) {
-            return $this->baseUrl;
+            return $session['host'] ?? $this->entryHost();
         }
         return $this->hostOf($region);
     }
@@ -306,14 +408,14 @@ final class FoxLogin
      * @param array<string, mixed>|null $body
      * @return array<string, mixed>|null
      */
-    private function atAccountHost(string $method, string $path, ?array $body, ?string $token): ?array
+    private function atAccountHost(string $method, string $path, ?array $body, ?string $token, bool $typed = true): ?array
     {
         $headers = ['X-Fox-Publishable-Key' => $this->key];
         if ($token !== null) {
             $headers['Authorization'] = 'Bearer ' . $token;
         }
         try {
-            return $this->http->request($method, $this->sessionHost() . $path, $headers, $body);
+            return $this->http->request($method, $this->sessionHost() . $path, $headers, $body, $typed);
         } catch (FoxLoginError $e) {
             $next = $this->wrongRegionHost($e);
             if ($next === null) {
@@ -325,7 +427,7 @@ final class FoxLogin
                 $this->session['host_region'] = $region !== '' ? $region : '?';
                 $this->persist();
             }
-            return $this->http->request($method, $next . $path, $headers, $body);
+            return $this->http->request($method, $next . $path, $headers, $body, $typed);
         }
     }
 
@@ -419,7 +521,7 @@ final class FoxLogin
         if ($this->config === null) {
             $data = $this->http->request(
                 'GET',
-                $this->baseUrl . '/v1/client/app',
+                $this->entryHost() . '/v1/client/app',
                 ['X-Fox-Publishable-Key' => $this->key]
             ) ?? [];
             $this->config = AppConfig::fromArray($data);
@@ -443,7 +545,7 @@ final class FoxLogin
     {
         $r = $this->http->request(
             'GET',
-            $this->baseUrl . '/v1/client/ip',
+            $this->entryHost() . '/v1/client/ip',
             ['X-Fox-Publishable-Key' => $this->key]
         ) ?? [];
         return [
@@ -528,7 +630,7 @@ final class FoxLogin
      */
     private function completeSignIn(string $path, array $body, ?string $host = null): array
     {
-        $host ??= $this->baseUrl;
+        $host ??= $this->entryHost();
         $data = $this->post($path, $body, $host) ?? [];
         $status = $data['status'] ?? null;
         if ($status === 'mfa_required' || $status === 'mfa_setup_required') {
@@ -575,7 +677,7 @@ final class FoxLogin
     public function verifyMfa(array $input): User
     {
         // Verified at the region that issued the MFA token.
-        $host = $this->mfaHosts[$input['mfaToken']] ?? $this->baseUrl;
+        $host = $this->mfaHosts[$input['mfaToken']] ?? $this->entryHost();
         $body = ['mfa_token' => $input['mfaToken'], 'code' => $input['code']];
         if (($input['factor'] ?? '') !== '') {
             $body['factor'] = $input['factor'];
@@ -615,7 +717,7 @@ final class FoxLogin
         $r = $this->mfaCall('/v1/client/mfa/totp/enable', ['code' => $input['code']], $mfaToken) ?? [];
         $user = null;
         if ($mfaToken !== null && $mfaToken !== '' && isset($r['user'], $r['access_token'])) {
-            $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+            $host = $this->mfaHosts[$mfaToken] ?? $this->entryHost();
             unset($this->mfaHosts[$mfaToken]);
             $session = Session::fromArray($r);
             $this->save($session->user, $session->tokens, $host);
@@ -645,7 +747,7 @@ final class FoxLogin
     private function mfaCall(string $path, array $body, ?string $mfaToken = null): ?array
     {
         if ($mfaToken !== null && $mfaToken !== '') {
-            return $this->post($path, array_merge($body, ['mfa_token' => $mfaToken]), $this->mfaHosts[$mfaToken] ?? $this->baseUrl);
+            return $this->post($path, array_merge($body, ['mfa_token' => $mfaToken]), $this->mfaHosts[$mfaToken] ?? $this->entryHost());
         }
         $token = $this->getToken();
         if ($token === null) {
@@ -791,7 +893,7 @@ final class FoxLogin
         if (($input['country'] ?? '') !== '') {
             $query['country'] = $input['country'];
         }
-        return $this->baseUrl . '/v1/oauth/' . $provider . '/start?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        return $this->pageUrl($this->entryHost() . '/v1/oauth/' . $provider . '/start?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986));
     }
 
     /**
@@ -863,7 +965,7 @@ final class FoxLogin
      */
     public function exchangeGoogleCode(string $code, ?string $region = null): array
     {
-        $host = $region !== null && $region !== '' ? $this->hostOf($region) : $this->baseUrl;
+        $host = $region !== null && $region !== '' ? $this->hostOf($region) : $this->entryHost();
         return $this->completeSignIn('/v1/client/oauth/token', ['code' => $code], $host);
     }
 
@@ -1012,7 +1114,7 @@ final class FoxLogin
         if (preg_match('/^(prt|fit)_([a-z]{2})_/', $token, $m) === 1 && $m[1] === $prefix) {
             return $this->hostOf($m[2]);
         }
-        return $this->baseUrl;
+        return $this->entryHost();
     }
 
     /** The host to retry at for a 409 `wrong_region` answer, or null. */
@@ -1280,7 +1382,7 @@ final class FoxLogin
     public function signInWithMagicLink(array $input): array
     {
         $region = $input['region'] ?? null;
-        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->baseUrl;
+        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->entryHost();
         return $this->completeSignIn('/v1/client/sign_in/magic_link/verify', ['token' => $input['token']], $host);
     }
 
@@ -1296,7 +1398,7 @@ final class FoxLogin
     public function sendMfaSmsCode(array $input): array
     {
         $mfaToken = (string) $input['mfaToken'];
-        $result = $this->post('/v1/client/sign_in/mfa/sms', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->baseUrl);
+        $result = $this->post('/v1/client/sign_in/mfa/sms', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->entryHost());
         return self::status($result, 'code_sent');
     }
 
@@ -1330,7 +1432,7 @@ final class FoxLogin
         $r = $this->mfaCall('/v1/client/mfa/sms/enable', ['code' => $input['code']], $mfaToken) ?? [];
         $user = null;
         if ($mfaToken !== null && $mfaToken !== '' && isset($r['user'], $r['access_token'])) {
-            $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+            $host = $this->mfaHosts[$mfaToken] ?? $this->entryHost();
             unset($this->mfaHosts[$mfaToken]);
             $session = Session::fromArray($r);
             $this->save($session->user, $session->tokens, $host);
@@ -1475,7 +1577,7 @@ final class FoxLogin
     {
         return self::challenge($this->http->request(
             'POST',
-            $this->baseUrl . '/v1/client/sign_in/passkey',
+            $this->entryHost() . '/v1/client/sign_in/passkey',
             ['X-Fox-Publishable-Key' => $this->key]
         ));
     }
@@ -1489,7 +1591,7 @@ final class FoxLogin
     public function finishPasskeySignIn(array $input): array
     {
         $body = ['passkey_token' => $input['passkeyToken'], 'credential' => self::credential($input['credential'] ?? null)];
-        return $this->completeSignIn('/v1/client/sign_in/passkey/verify', $body, $this->baseUrl);
+        return $this->completeSignIn('/v1/client/sign_in/passkey/verify', $body, $this->entryHost());
     }
 
     /**
@@ -1502,7 +1604,7 @@ final class FoxLogin
     public function startPasskeyMfa(array $input): array
     {
         $mfaToken = (string) $input['mfaToken'];
-        return self::challenge($this->post('/v1/client/sign_in/mfa/passkey', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->baseUrl));
+        return self::challenge($this->post('/v1/client/sign_in/mfa/passkey', ['mfa_token' => $mfaToken], $this->mfaHosts[$mfaToken] ?? $this->entryHost()));
     }
 
     /**
@@ -1519,7 +1621,7 @@ final class FoxLogin
             'passkey_token' => $input['passkeyToken'],
             'credential' => self::credential($input['credential'] ?? null),
         ];
-        $host = $this->mfaHosts[$mfaToken] ?? $this->baseUrl;
+        $host = $this->mfaHosts[$mfaToken] ?? $this->entryHost();
         $session = Session::fromArray($this->post('/v1/client/sign_in/mfa/passkey/verify', $body, $host) ?? []);
         unset($this->mfaHosts[$mfaToken]);
         $this->save($session->user, $session->tokens, $host);
@@ -1568,7 +1670,7 @@ final class FoxLogin
         if (($input['locale'] ?? '') !== '') {
             $query['locale'] = $input['locale'];
         }
-        return $this->baseUrl . '/hosted/' . $page . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        return $this->pageUrl($this->entryHost() . '/hosted/' . $page . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986));
     }
 
     /**
@@ -1582,7 +1684,7 @@ final class FoxLogin
     public function exchangeHostedCode(array $input): array
     {
         $region = $input['region'] ?? null;
-        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->baseUrl;
+        $host = is_string($region) && trim($region) !== '' ? $this->hostOf($region) : $this->entryHost();
         return $this->completeSignIn('/v1/client/hosted/token', [
             'code' => $input['code'],
             'code_verifier' => $input['codeVerifier'],
@@ -1639,7 +1741,7 @@ final class FoxLogin
         if (($input['locale'] ?? '') !== '') {
             $query['locale'] = $input['locale'];
         }
-        return $this->sessionHost() . '/hosted/sign-out?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        return $this->pageUrl($this->sessionHost() . '/hosted/sign-out?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986));
     }
 
     /** Ends the session on the server and locally. */

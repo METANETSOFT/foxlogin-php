@@ -41,8 +41,16 @@ final class TokenVerifier
      *   applicationId?: string,
      *   algorithm?: string,
      *   keys?: array<string, Key>|array{keys: array<int, array<string, mixed>>}|array<int, array<string, mixed>>,
-     *   httpClient?: ClientInterface
-     * } $options `algorithm` pins the application's signing algorithm (`EdDSA` or `ML-DSA-44`,
+     *   httpClient?: ClientInterface,
+     *   issuer?: string,
+     *   discoveryUrl?: string,
+     *   allowedHosts?: array<int, string>
+     * } $options The key sets and the issuer come from the discovery document (`jwks_uris`:
+     *   one key set per region, so a region added later verifies without an update; `issuer`),
+     *   read from `discoveryUrl` (default `https://api.foxlogin.app`); an unknown key id reads
+     *   it again first (at most every 30 seconds). `jwksUrl` (one key set) and `issuer`
+     *   override them; with `jwksUrl` or `keys` no document is read and the issuer is
+     *   `https://api.foxlogin.app` unless `issuer` says otherwise. `algorithm` pins the application's signing algorithm (`EdDSA` or `ML-DSA-44`,
      *   as in `Application::$tokenAlg`): a token signed with the other one is refused. `keys`
      *   replaces the remote key set (a JWKS array, a list of JWKs, or Ed25519 `Key` objects by
      *   key id).
@@ -76,7 +84,8 @@ final class TokenVerifier
             throw self::invalid("The application's tokens are signed with {$pinned}; this token uses {$alg}.");
         }
 
-        $key = self::findKey($kid, $options);
+        $issuer = $options['issuer'] ?? self::ISSUER;
+        $key = self::findKey($kid, $options, $issuer);
         if ($key['alg'] !== $alg) {
             throw self::invalid("The token's algorithm is not the algorithm of its key.");
         }
@@ -94,7 +103,7 @@ final class TokenVerifier
         }
 
         $payload = self::decodeObject($parts[1], 'payload');
-        self::checkRegisteredClaims($payload);
+        self::checkRegisteredClaims($payload, $issuer);
         $claims = SessionClaims::fromArray($payload);
 
         if (isset($options['applicationId']) && $claims->app !== $options['applicationId']) {
@@ -181,7 +190,7 @@ final class TokenVerifier
      * @param array<string, mixed> $options
      * @return array{alg: string, key: string}
      */
-    private static function findKey(string $kid, array $options): array
+    private static function findKey(string $kid, array $options, string &$issuer): array
     {
         if (isset($options['keys'])) {
             $keys = self::injectedKeys($options['keys']);
@@ -190,26 +199,80 @@ final class TokenVerifier
             }
             return $keys[$kid];
         }
+        if (isset($options['jwksUrl'])) {
+            return self::keyAt($options['jwksUrl'], $kid, $options['httpClient'] ?? null) ?? throw self::invalid('Unknown key id.');
+        }
 
-        $url = $options['jwksUrl'] ?? self::DEFAULT_JWKS_URL;
+        // The key set of every region the discovery document lists, and its issuer.
+        $http = $options['httpClient'] ?? (self::$defaultHttp ??= new Client());
+        $discovery = Discovery::shared(
+            $options['discoveryUrl'] ?? Discovery::DEFAULT_BASE_URL,
+            new HostPolicy([$options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            $http
+        );
+        $doc = $discovery->get();
+        $key = self::keyIn($doc['jwks_uris'], $kid, $http);
+        if ($key === null) {
+            // A key of a region added later: read the document again, then its key sets.
+            $discovery->refreshIfOlder(self::UNKNOWN_KID_COOLDOWN_SECONDS);
+            $doc = $discovery->current();
+            $key = self::keyIn($doc['jwks_uris'], $kid, $http);
+        }
+        $issuer = $options['issuer'] ?? $doc['issuer'];
+        return $key ?? throw self::invalid('Unknown key id.');
+    }
+
+    private static ?Client $defaultHttp = null;
+
+    /**
+     * The key in any of these key sets. A key set that cannot be read is skipped; when none
+     * holds the key and one could not be read, that error is thrown.
+     *
+     * @param array<int, string> $urls
+     * @return array{alg: string, key: string}|null
+     */
+    private static function keyIn(array $urls, string $kid, ClientInterface $http): ?array
+    {
+        $error = null;
+        foreach ($urls !== [] ? $urls : [self::DEFAULT_JWKS_URL] as $url) {
+            try {
+                $key = self::keyAt($url, $kid, $http);
+            } catch (FoxLoginError $e) {
+                $error ??= $e;
+                continue;
+            }
+            if ($key !== null) {
+                return $key;
+            }
+        }
+        if ($error !== null) {
+            throw $error;
+        }
+        return null;
+    }
+
+    /**
+     * The key of one key set: cached for an hour; an unknown kid fetches it again, but not more
+     * often than every 30 seconds (tokens with made-up key ids must not make us hammer the JWKS
+     * endpoint).
+     *
+     * @return array{alg: string, key: string}|null
+     */
+    private static function keyAt(string $url, string $kid, ?ClientInterface $http): ?array
+    {
         $now = time();
         $cached = self::$cache[$url] ?? null;
         if ($cached !== null && $now - $cached['fetchedAt'] < self::CACHE_TTL_SECONDS) {
             if (isset($cached['keys'][$kid])) {
                 return $cached['keys'][$kid];
             }
-            // An unknown kid fetches the key set again, but not more often than every 30 seconds:
-            // tokens with made-up key ids must not make us hammer the JWKS endpoint.
             if ($now - $cached['fetchedAt'] < self::UNKNOWN_KID_COOLDOWN_SECONDS) {
-                throw self::invalid('Unknown key id.');
+                return null;
             }
         }
-        $keys = self::fetchKeys($url, $options['httpClient'] ?? null);
+        $keys = self::fetchKeys($url, $http);
         self::$cache[$url] = ['keys' => $keys, 'fetchedAt' => time()];
-        if (!isset($keys[$kid])) {
-            throw self::invalid('Unknown key id.');
-        }
-        return $keys[$kid];
+        return $keys[$kid] ?? null;
     }
 
     /**
@@ -262,10 +325,10 @@ final class TokenVerifier
     /**
      * @param array<string, mixed> $payload
      */
-    private static function checkRegisteredClaims(array $payload): void
+    private static function checkRegisteredClaims(array $payload, string $issuer = self::ISSUER): void
     {
         $now = time();
-        if (($payload['iss'] ?? null) !== self::ISSUER) {
+        if (($payload['iss'] ?? null) !== $issuer) {
             throw self::invalid('Unexpected issuer.');
         }
         $exp = $payload['exp'] ?? null;

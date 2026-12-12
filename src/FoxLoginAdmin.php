@@ -16,14 +16,20 @@ use GuzzleHttp\ClientInterface;
  */
 final class FoxLoginAdmin
 {
-    private string $base;
+    /** The `baseUrl` option, or null: the discovery document's `management_api`. */
+    private ?string $base;
+    private Discovery $discovery;
     private string $key;
     private JsonClient $http;
 
     /**
      * `secretKey` and `apiKey` are the same option; `secretKey` wins when both are set.
      *
-     * @param array{apiKey?: string, secretKey?: string, baseUrl?: string, httpClient?: ClientInterface} $options
+     * @param array{apiKey?: string, secretKey?: string, baseUrl?: string, discoveryUrl?: string, allowedHosts?: array<int, string>, httpClient?: ClientInterface} $options
+     *   `baseUrl` pins the Management API host (the discovery document's `management_api`
+     *   otherwise) and is where the document is read from; `discoveryUrl` reads it from another
+     *   address (default `https://api.foxlogin.app`); `allowedHosts` lets it name hosts outside
+     *   foxlogin.app.
      * @throws FoxLoginError `invalid_api_key` when the key starts with neither `sk_` nor `fk_`.
      */
     public function __construct(array $options)
@@ -37,8 +43,14 @@ final class FoxLoginAdmin
             );
         }
         $this->key = $apiKey;
-        $this->base = rtrim($options['baseUrl'] ?? TokenVerifier::ISSUER, '/');
-        $this->http = new JsonClient($options['httpClient'] ?? new Client());
+        $this->base = isset($options['baseUrl']) && $options['baseUrl'] !== '' ? rtrim($options['baseUrl'], '/') : null;
+        $guzzle = $options['httpClient'] ?? new Client();
+        $this->http = new JsonClient($guzzle);
+        $this->discovery = Discovery::shared(
+            $options['discoveryUrl'] ?? $this->base ?? Discovery::DEFAULT_BASE_URL,
+            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            $guzzle
+        );
     }
 
     /**
@@ -47,11 +59,58 @@ final class FoxLoginAdmin
      */
     private function call(string $method, string $path, ?array $body = null): ?array
     {
+        $doc = $this->discovery->get();
+        [$method, $full] = Discovery::resolve($doc, $method, '/v1' . $path);
         return $this->http->request(
             $method,
-            $this->base . '/v1' . $path,
+            $this->host($doc) . $full,
             ['Authorization' => 'Bearer ' . $this->key],
             $body
+        );
+    }
+
+    /** @param array<string, mixed> $doc */
+    private function host(array $doc): string
+    {
+        return $this->base ?? $doc['management_api'];
+    }
+
+    /**
+     * The discovery document in use (see `FoxLogin::getDiscovery()`).
+     *
+     * @return array<string, mixed>
+     */
+    public function getDiscovery(): array
+    {
+        return $this->discovery->get();
+    }
+
+    /**
+     * Sends any Management API operation of the discovery document by its name (`operationId`
+     * in the API reference), also one newer than this package, with the key as Bearer.
+     * `{name}` placeholders of its path come from `params` (URL-encoded). An end-user operation
+     * throws `wrong_server`.
+     *
+     * ```php
+     * $admin->request('users.sessions.revoke_all', ['params' => ['app_id' => 'app_…', 'user_id' => 'usr_…']]);
+     * ```
+     *
+     * @param array{params?: array<string, scalar|null>, query?: array<string, mixed>, body?: array<string, mixed>|null} $options
+     * @return array<string, mixed>|null
+     */
+    public function request(string $operation, array $options = []): ?array
+    {
+        $doc = $this->discovery->get();
+        $op = Discovery::operation($doc, $operation);
+        if ($op['server'] !== 'management') {
+            throw new FoxLoginError(0, 'wrong_server', "\"{$operation}\" is not a Management API operation (server \"{$op['server']}\").", false, null, null, ['server' => $op['server']]);
+        }
+        return $this->http->request(
+            $op['method'],
+            $this->host($doc) . Discovery::fillPath($op, $options['params'] ?? [], $options['query'] ?? []),
+            ['Authorization' => 'Bearer ' . $this->key],
+            $options['body'] ?? null,
+            false
         );
     }
 
