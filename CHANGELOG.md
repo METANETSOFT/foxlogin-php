@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.11.0-beta.1 — 2026-12-12
+
+Pre-release for SDK contract 0.11. Versions come from git tags: the owner tags `v0.11.0-beta.1`.
+
+- Hosts and paths come from the discovery document (`GET /.well-known/foxlogin-configuration`):
+  region hosts, the management API, the key sets (`jwks_uris`), the issuer and the method, path
+  and server of every operation. A region or path added after this release is used without an
+  update. The document is cached for its `max-age` (memory; `FoxLogin` also keeps it in the
+  session storage), revalidated with `If-None-Match`, and on failure the last good copy, then
+  the built-in hosts and paths are used; a failed read is retried after 60 s. Discovery never
+  fails a sign-in by itself.
+- A document is used only if every host in it is `https` under `foxlogin.app`; otherwise it is
+  ignored and the last good copy stays. New options `discoveryUrl` and `allowedHosts` on
+  `FoxLogin`, `FoxLoginAdmin` and `TokenVerifier::verifyToken`; `baseUrl` trusts its own host.
+  `http` only for `localhost`, `127.0.0.1` and `::1`, and only when allowed.
+- Calls after sign-in still go to the account's region, now with that region's host from the
+  document (a region the package does not know works too).
+- New `request($operation, ['params', 'query', 'body'])` on `FoxLogin` and `FoxLoginAdmin` for
+  any operation by name; `FoxLogin::operationUrl()`; `getDiscovery()` on both. Typed methods and
+  URL builders resolve through the same document.
+- `verifyToken` checks `iss` against the document's issuer (new `issuer` option overrides); an
+  unknown `kid` reads the document again at most every 30 s, then the key sets.
+
 ## 0.10.0-beta.1 — 2026-12-10
 
 Pre-release for SDK contract 0.10. Versions come from git tags: the owner tags `v0.10.0-beta.1`.
