@@ -10,6 +10,36 @@ namespace FoxLogin;
  */
 class FoxLoginError extends \RuntimeException
 {
+    /** 403: changing an identifier needs an authenticator app, a passkey or recovery codes (`details.factors`). */
+    public const STRONG_FACTOR_REQUIRED = 'strong_factor_required';
+    /** 410: the link was sent to a value the account no longer has (or the account is gone). */
+    public const LINK_STALE = 'link_stale';
+    /** 403: a restricted (requirements) token used where a full session is needed. */
+    public const REQUIREMENTS_PENDING = 'requirements_pending';
+    /** 409: the value belongs to another account. */
+    public const IDENTIFIER_TAKEN = 'identifier_taken';
+    /** 409: identifiers are changed through the identifier flows, not a profile/user update. */
+    public const IDENTIFIER_CHANGE_REQUIRED = 'identifier_change_required';
+    /** 409: the user's last identifier cannot be removed. */
+    public const LAST_IDENTIFIER = 'last_identifier';
+    /** 409: the last identifier of a kind the application requires cannot be removed. */
+    public const REQUIRED_IDENTIFIER = 'required_identifier';
+    /** 423: the user's identifiers are frozen (a change is disputed). */
+    public const IDENTIFIERS_FROZEN = 'identifiers_frozen';
+    /** 400: users do not choose labels at sign-up; your backend sets them (`setLabels`). */
+    public const LABELS_NOT_ALLOWED = 'labels_not_allowed';
+    /** 403: the application does not offer guest accounts. */
+    public const GUEST_DISABLED = 'guest_disabled';
+    /** 400: no email, phone or username was given. */
+    public const MISSING_IDENTIFIER = 'missing_identifier';
+    /** 402: the organization's plan does not include this. */
+    public const PLAN_LIMIT = 'plan_limit';
+    /** 422: a custom field can be deleted only after it has been off for 30 days. */
+    public const CUSTOM_FIELD_NOT_DELETABLE = 'custom_field_not_deletable';
+    public const INVALID_EMAIL = 'invalid_email';
+    public const INVALID_PHONE = 'invalid_phone';
+    public const INVALID_USERNAME = 'invalid_username';
+
     private int $status;
     private string $errorCode;
     private bool $retryable;
@@ -47,6 +77,12 @@ class FoxLoginError extends \RuntimeException
     public function getErrorCode(): string
     {
         return $this->errorCode;
+    }
+
+    /** Whether the error has this code (see the constants, e.g. `FoxLoginError::LINK_STALE`). */
+    public function is(string $code): bool
+    {
+        return $this->errorCode === $code;
     }
 
     public function isRetryable(): bool

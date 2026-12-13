@@ -36,11 +36,11 @@ final class JsonClient
 
     /**
      * @param array<string, string> $headers
-     * @param array<string, mixed>|null $body
+     * @param array<string, mixed>|\stdClass|null $body `stdClass` sends an empty JSON object
      * @param bool $typed false for a URL already taken from the discovery document
      * @return array<string, mixed>|null
      */
-    public function request(string $method, string $url, array $headers, ?array $body = null, bool $typed = true): ?array
+    public function request(string $method, string $url, array $headers, array|\stdClass|null $body = null, bool $typed = true): ?array
     {
         if ($typed && $this->route !== null) {
             [$method, $url] = ($this->route)($method, $url);

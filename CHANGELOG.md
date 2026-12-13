@@ -19,6 +19,62 @@
   `FoxLoginAdmin` and `TokenVerifier::verifyToken`. Explicit `baseUrl` / `discoveryUrl`
   options win; then the variable; then the built-in hosts.
 
+- Flexible sign-in identifiers (email, phone, username; the email may be absent):
+  - New `FoxLogin\Identifier` value object. `User` gains `phone`, `phoneVerified`, `username`,
+    `identifiers`, `frozen`, `identifierChange` and `displayIdentifier()`.
+  - `SessionClaims` gains `phoneNumber`, `phoneNumberVerified`, `preferredUsername` and `req`
+    (with `hasRequirements()`).
+  - `AppConfig::$identifiers` (`email` / `phone` / `username` modes, `guest`,
+    `default_calling_code`) with `identifierMode()`, `guestEnabled()`, `defaultCallingCode()`.
+    Field mode `on` is read as `optional`. Custom fields carry `off_since`
+    (`customFieldOffSince()`).
+  - `signUp()` takes `email`, `phone` and/or `username` (at least one) and returns
+    `verification_sent` with its `channel`, or signs in at once for a username only.
+    `verifySignUp()` and the sign-up steps (`startSignUp`, `checkSignUpCode`,
+    `completeSignUp`) take `email`, `phone` or `identifier`. New `signUpAsGuest()`.
+  - `sendSignInCode(['identifier'])` and the new `verifySignInCode()` use
+    `/v1/client/sign_in/code`. `startPasswordReset()` / `confirmPasswordReset()` and
+    `locate()` take `identifier`. New `hostForIdentifier()`.
+  - Sign-in status `requirements`: the restricted token is kept apart from the session (it is
+    stored in the session storage). It is used only by the profile and identifier calls. New
+    `pendingRequirements()`, `requirementsToken()` and `completeRequirements()`.
+  - Identifier management (`FoxLogin\Frontend\Identifiers`, also on `FoxLogin`):
+    - `listIdentifiers`, `startIdentifierChange`, `submitOldCode`, `passkeyOptionsForChange`
+    - `submitFactor`, `confirmIdentifierChange`, `resendIdentifierChangeCode`,
+      `cancelIdentifierChange`
+    - `makeIdentifierPrimary`, `disputeIdentifierChange`, `restoreIdentifierDispute`
+  - Server:
+    - `createUser()` takes `email` / `phone` / `username`, `emailVerified` and
+      `phoneVerified`.
+    - New `updateUser()`, `listUsers()` (filters incl. `emailVerified` / `phoneVerified`) and
+      `setLabels()`.
+    - New identifier calls: `listUserIdentifiers()`, `addUserIdentifier()`,
+      `updateUserIdentifier()` and `deleteUserIdentifier()`. They return `applied`, or
+      `approval_requested` on 202. New `unfreezeUser()`.
+    - New `verifyLink()` (`POST /v1/links/verify`).
+  - New `FoxLoginError` constants for the identifier error codes (`strong_factor_required`,
+    `link_stale`, `requirements_pending`, `invalid_phone`, ...) and `FoxLoginError::is()`.
+  - README: new sections on flexible identifiers and on server identifiers / labels / links,
+    including the "Let users choose a label" recipe.
+
+### Breaking changes
+
+- `User::$email` is `?string`: users without an email exist.
+- `signUp()` no longer accepts `labels`: it throws `labels_not_allowed` before sending. Set
+  labels from your backend with `setLabels()`. The email is optional; one identifier is
+  required (`missing_identifier`).
+- `TokenVerifier::verifyToken()` and the server's remote `verifyToken()` refuse tokens with a
+  non-empty `req` claim: `403 requirements_pending`.
+- Sign-in results may have status `requirements`. `verifyMfa()` / `finishMfa()` throw
+  `requirements_pending` when the second step ends there.
+- A refresh that answers `requirements` signs the session out and keeps the restricted token
+  apart.
+- `createUser()` sends `email_verified` only with an email, and `phone_verified` only with a
+  phone. Without any identifier it throws `missing_identifier`.
+- `JsonClient::request()` accepts `array|\stdClass|null` as the body.
+- The server dropped `label_groups` from app info. `AppConfig` never exposed it, so code using
+  the SDK does not change.
+
 ## 0.11.0-beta.1 — 2026-12-13
 
 Pre-release for SDK contract 0.11. Versions come from git tags: the owner tags `v0.11.0-beta.1`.

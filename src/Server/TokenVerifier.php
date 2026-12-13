@@ -23,7 +23,8 @@ use GuzzleHttp\Exception\GuzzleException;
  * and OpenSSL's PHP binding cannot verify one, so this SDK **fails closed** on ML-DSA-44 tokens
  * (`invalid_token`, saying ML-DSA-44 is not available); it never skips the signature check.
  * Checks the issuer, expiry and not-before (60 s leeway), the subject and optionally the
- * application.
+ * application. A restricted token (non-empty `req` claim: a sign-in that still has
+ * requirements) is refused with `403 requirements_pending`, after its signature checks out.
  */
 class TokenVerifier
 {
@@ -117,8 +118,31 @@ class TokenVerifier
         if (isset($options['applicationId']) && $claims->app !== $options['applicationId']) {
             throw new FoxLoginError(401, 'wrong_application', 'The token belongs to another application.');
         }
+        if ($claims->hasRequirements()) {
+            // A restricted token of a sign-in that still owes something: never a signed-in user.
+            throw self::requirementsPending($claims->req);
+        }
 
         return $claims;
+    }
+
+    /**
+     * `403 requirements_pending` (`getDetails()['requirements']`): the token belongs to a
+     * sign-in that still has requirements to meet (`req` claim), so it does not sign anyone in.
+     *
+     * @param list<string> $requirements
+     */
+    public static function requirementsPending(array $requirements): FoxLoginError
+    {
+        return new FoxLoginError(
+            403,
+            FoxLoginError::REQUIREMENTS_PENDING,
+            'This sign-in still has requirements to meet; the token only works for meeting them.',
+            false,
+            null,
+            null,
+            ['requirements' => $requirements]
+        );
     }
 
     /**

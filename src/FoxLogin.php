@@ -8,7 +8,8 @@ use FoxLogin\Frontend\FoxLoginFrontend;
 
 /**
  * End-user client with every feature as a method: the frontend core (`FoxLoginFrontend`) plus
- * social sign-in, magic links, passkeys, two-factor, SMS sign-in, hosted pages and invitations.
+ * social sign-in, magic links, passkeys, two-factor, SMS sign-in, hosted pages, invitations and
+ * identifier management.
  * Kept for backward compatibility; each method calls the feature unit of the same name in
  * `FoxLogin\Frontend\…`. For the smallest footprint use `FoxLoginFrontend` and only the units
  * you call (Composer then never loads the others).
@@ -460,5 +461,117 @@ final class FoxLogin extends FoxLoginFrontend
     public function hostedSignOutUrl(array $input): ?string
     {
         return Frontend\Hosted::hostedSignOutUrl($this, $input);
+    }
+
+
+    /**
+     * The signed-in user's identifiers, strong factors and whether they are frozen.
+     *
+     * @return array{identifiers: list<Identifier>, factors: array<string, bool>, frozen: bool}
+     */
+    public function listIdentifiers(): array
+    {
+        return Frontend\Identifiers::listIdentifiers($this);
+    }
+
+    /**
+     * Starts adding, changing or deleting an identifier (see `Frontend\Identifiers`).
+     *
+     * @param array{action: 'add'|'change'|'delete', kind: 'email'|'phone'|'username', identifierId?: string, value?: string} $input
+     * @return array{id: string, action: string, kind: string, steps: list<array{step: string, done: bool}>, factors: list<string>, expiresAt: ?string}
+     */
+    public function startIdentifierChange(array $input): array
+    {
+        return Frontend\Identifiers::startIdentifierChange($this, $input);
+    }
+
+    /**
+     * The code sent to the value being changed.
+     *
+     * @return array{id: string, action: string, kind: string, steps: list<array{step: string, done: bool}>, factors: list<string>, expiresAt: ?string}
+     */
+    public function submitOldCode(string $changeId, string $code): array
+    {
+        return Frontend\Identifiers::submitOldCode($this, $changeId, $code);
+    }
+
+    /**
+     * Passkey request options for the change's factor step.
+     *
+     * @return array{passkeyToken: string, options: array<string, mixed>}
+     */
+    public function passkeyOptionsForChange(string $changeId): array
+    {
+        return Frontend\Identifiers::passkeyOptionsForChange($this, $changeId);
+    }
+
+    /**
+     * The change's factor step: `totp`, `recoveryCode`, or `passkeyToken` + `credential`.
+     *
+     * @param array{totp?: string, recoveryCode?: string, passkeyToken?: string, credential?: array<string, mixed>|string} $factor
+     * @return array{id: string, action: string, kind: string, steps: list<array{step: string, done: bool}>, factors: list<string>, expiresAt: ?string}
+     */
+    public function submitFactor(string $changeId, array $factor): array
+    {
+        return Frontend\Identifiers::submitFactor($this, $changeId, $factor);
+    }
+
+    /**
+     * Applies the change with the code sent to the new value.
+     *
+     * @param array{code?: string} $input
+     * @return array{user: ?User, identifiers: list<Identifier>}
+     */
+    public function confirmIdentifierChange(string $changeId, array $input = []): array
+    {
+        return Frontend\Identifiers::confirmIdentifierChange($this, $changeId, $input);
+    }
+
+    /**
+     * Sends the change's current code again.
+     *
+     * @return array{status: string}
+     */
+    public function resendIdentifierChangeCode(string $changeId): array
+    {
+        return Frontend\Identifiers::resendIdentifierChangeCode($this, $changeId);
+    }
+
+    /** Cancels a change that is not applied yet. */
+    public function cancelIdentifierChange(string $changeId): void
+    {
+        Frontend\Identifiers::cancelIdentifierChange($this, $changeId);
+    }
+
+    /**
+     * Makes a verified extra identifier the primary one of its kind.
+     *
+     * @return array{user: ?User, identifiers: list<Identifier>}
+     */
+    public function makeIdentifierPrimary(string $identifierId): array
+    {
+        return Frontend\Identifiers::makeIdentifierPrimary($this, $identifierId);
+    }
+
+    /**
+     * "This wasn't me", with the token of the change notice's link: freezes the identifiers.
+     *
+     * @param array{token: string} $input
+     * @return array<string, mixed>
+     */
+    public function disputeIdentifierChange(array $input): array
+    {
+        return Frontend\Identifiers::disputeIdentifierChange($this, $input);
+    }
+
+    /**
+     * Undoes a disputed change with a strong factor enrolled before it.
+     *
+     * @param array{totp?: string, recoveryCode?: string, passkeyToken?: string, credential?: array<string, mixed>|string} $factor
+     * @return array{user: ?User, identifiers: list<Identifier>}
+     */
+    public function restoreIdentifierDispute(string $disputeId, array $factor): array
+    {
+        return Frontend\Identifiers::restoreIdentifierDispute($this, $disputeId, $factor);
     }
 }

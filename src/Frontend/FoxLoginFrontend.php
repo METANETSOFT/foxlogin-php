@@ -19,8 +19,9 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 
 /**
- * The frontend core client (publishable key): configuration, sign-up (one call or in steps),
- * password and email-code sign-in, password reset, the second sign-in step with a code
+ * The frontend core client (publishable key): configuration, sign-up (one call or in steps,
+ * with an email, a phone or a username; guests), password and code sign-in, password reset,
+ * requirements (`completeRequirements()`), the second sign-in step with a code
  * (`verifyMfa()`), tokens and refresh, profile, own sessions (`request('client.sessions.list')`),
  * sign-out, plus locate / availability / IP checks and discovery requests.
  *
@@ -34,7 +35,8 @@ use GuzzleHttp\ClientInterface;
  *
  * Every other feature is its own class of static functions that take this client first, so
  * Composer's autoloader only loads the ones the application calls:
- * `FoxLogin\Frontend\Social`, `MagicLink`, `Passkeys`, `Mfa`, `Sms`, `Hosted`, `Invitations`.
+ * `FoxLogin\Frontend\Social`, `MagicLink`, `Passkeys`, `Mfa`, `Sms`, `Hosted`, `Invitations`,
+ * `Identifiers`.
  * `FoxLogin\FoxLogin` is this client with every feature as a method.
  *
  * Users are stored in their country's region; every call goes to the right region host on its
@@ -87,6 +89,15 @@ class FoxLoginFrontend
     private array $emailHosts = [];
     /** @var array<string, string> MFA token -> host that issued it. */
     private array $mfaHosts = [];
+
+    /**
+     * A sign-in that still owes something (`status: requirements`): its restricted token, the
+     * host that issued it and what is owed. Never a signed-in session: `getToken()` does not
+     * return it. Kept in the session storage next to the session.
+     *
+     * @var array{token: string, refresh_token: ?string, host: string, user: ?User, expires_at: int, requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}}|null
+     */
+    private ?array $pending = null;
 
     /** Reentrancy guard: PHP has no real concurrency within one process, but calling getToken()
      *  from inside a change listener while a refresh is already running must not start a second
@@ -155,6 +166,7 @@ class FoxLoginFrontend
 
     private function load(): void
     {
+        $this->loadPending();
         $raw = $this->storage->get($this->storageKey);
         if ($raw === null) {
             return;
@@ -173,6 +185,63 @@ class FoxLoginFrontend
             'access_token' => (string) $decoded['access_token'],
             'expires_at' => (int) $decoded['expires_at'],
             'session_id' => isset($decoded['session_id']) && is_string($decoded['session_id']) ? $decoded['session_id'] : null,
+        ];
+    }
+
+    private function loadPending(): void
+    {
+        $raw = $this->storage->get($this->storageKey . ':requirements');
+        $decoded = $raw !== null ? json_decode($raw, true) : null;
+        if (!is_array($decoded) || !is_string($decoded['token'] ?? null) || !is_string($decoded['host'] ?? null)) {
+            return;
+        }
+        $this->pending = [
+            'token' => $decoded['token'],
+            'refresh_token' => is_string($decoded['refresh_token'] ?? null) ? $decoded['refresh_token'] : null,
+            'host' => $decoded['host'],
+            'user' => is_array($decoded['user'] ?? null) && isset($decoded['user']['id']) ? User::fromArray($decoded['user']) : null,
+            'expires_at' => (int) ($decoded['expires_at'] ?? 0),
+            'requirements' => self::strings($decoded['requirements'] ?? null),
+            'details' => self::requirementDetails($decoded['details'] ?? null),
+        ];
+    }
+
+    private function persistPending(): void
+    {
+        $p = $this->pending;
+        if ($p === null) {
+            $this->storage->remove($this->storageKey . ':requirements');
+            return;
+        }
+        $this->storage->set($this->storageKey . ':requirements', json_encode([
+            'token' => $p['token'],
+            'refresh_token' => $p['refresh_token'],
+            'host' => $p['host'],
+            'user' => $p['user']?->toArray(),
+            'expires_at' => $p['expires_at'],
+            'requirements' => $p['requirements'],
+            'details' => $p['details'],
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function strings(mixed $value): array
+    {
+        return is_array($value) ? array_values(array_map('strval', array_filter($value, 'is_string'))) : [];
+    }
+
+    /**
+     * @return array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}
+     */
+    private static function requirementDetails(mixed $details): array
+    {
+        $d = is_array($details) ? $details : [];
+        return [
+            'fields' => self::strings($d['fields'] ?? null),
+            'identifiers' => self::strings($d['identifiers'] ?? null),
+            'verify' => is_array($d['verify'] ?? null) ? array_values(array_filter($d['verify'], 'is_array')) : [],
         ];
     }
 
@@ -354,14 +423,36 @@ class FoxLoginFrontend
         return $this->locateHost(['phone' => $phone], 'phone:' . (Validate::normalizePhone($phone) ?? trim($phone)));
     }
 
-    /** The region host of the user with this username (username sign-in); cached like emails. */
-    private function hostForUsername(string $username): string
+    /**
+     * The region host of the account with this sign-in identifier: what the user typed in the
+     * sign-in box (an email, a phone number or a username; Fox Login decides which, with the
+     * application's default calling code). Cached like emails. An address with `@` is located
+     * as an email; otherwise the server is sent `identifier`. A server older than flexible
+     * identifiers (its `getAppConfig()` has no `identifiers`) is asked by `phone` for an
+     * international number, by `username` where username sign-in is on, and not at all
+     * otherwise (the entry host).
+     */
+    public function hostForIdentifier(string $identifier): string
     {
-        return $this->locateHost(['username' => $username], 'username:' . strtolower(trim($username)));
+        $typed = trim($identifier);
+        if (str_contains($typed, '@')) {
+            return $this->hostForEmail($typed);
+        }
+        $config = $this->appConfigOrNull();
+        if ($config?->identifiers !== null) {
+            return $this->locateHost(['identifier' => $typed], 'identifier:' . strtolower($typed));
+        }
+        if (Validate::normalizePhone($typed) !== null) {
+            return $this->hostForPhone($typed);
+        }
+        if ($config?->usernameSignIn() === true) {
+            return $this->locateHost(['username' => $typed], 'username:' . strtolower($typed));
+        }
+        return $this->entryHost();
     }
 
     /**
-     * @param array{email?: string, phone?: string, username?: string} $body
+     * @param array{email?: string, phone?: string, username?: string, identifier?: string} $body
      */
     private function locateHost(array $body, string $cacheKey): string
     {
@@ -386,20 +477,21 @@ class FoxLoginFrontend
     }
 
     /**
-     * The region an account lives in, by its email, phone number or (since 0.11) username: one
-     * of them. Fox Login answers without telling whether the account exists. `signIn()` does
-     * this for you.
+     * The region an account lives in, by its email, phone number, username or (since flexible
+     * identifiers) `identifier`, what the user typed in the sign-in box: one of them. Fox Login
+     * answers without telling whether the account exists. `signIn()` does this for you.
      *
      * ```php
      * $fox->locate(['username' => 'ece']); // ['region' => 'TR', 'host' => 'https://tr.auth.foxlogin.app']
+     * $fox->locate(['identifier' => '0532 123 45 67']);
      * ```
      *
-     * @param array{email: string}|array{phone: string}|array{username: string} $input
+     * @param array{email: string}|array{phone: string}|array{username: string}|array{identifier: string} $input
      * @return array{region: string, host: string}
      */
     public function locate(array $input): array
     {
-        $body = array_intersect_key($input, ['email' => true, 'phone' => true, 'username' => true]);
+        $body = array_intersect_key($input, ['email' => true, 'phone' => true, 'username' => true, 'identifier' => true]);
         $r = $this->post('/v1/client/locate', $body) ?? [];
         $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
         $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
@@ -638,63 +730,253 @@ class FoxLoginFrontend
     }
 
     /**
-     * Always resolves to `['status' => 'verification_sent']`, also when the address already has
-     * an account. `profile` holds the values of the application's user fields (see
-     * `getAppConfig()`). The sign-up goes to the region of `country`. A malformed email
-     * (`invalid_email`) or profile phone (`invalid_field`, see `Validate::normalizePhone()`) is
-     * rejected before anything is sent, with status 0 and `getDetails()['field']`.
+     * The identifiers of a sign-up-shaped input, checked before anything is sent: `email`,
+     * `phone` (normalised to E.164) and `username`, whichever are given. Malformed values throw
+     * `invalid_email`, `invalid_phone` or `invalid_username` (status 0, `getDetails()['field']`).
      *
-     * @param array{email: string, password: string, country: string, name?: string, profile?: array<string, mixed>} $input
-     * @return array{status: string}
+     * @param array<string, mixed> $input
+     * @return array{email?: string, phone?: string, username?: string}
+     */
+    private static function identifierFields(array $input): array
+    {
+        $out = [];
+        $email = $input['email'] ?? null;
+        if (is_string($email) && trim($email) !== '') {
+            if (!Validate::isValidEmail($email)) {
+                throw new FoxLoginError(0, FoxLoginError::INVALID_EMAIL, 'Enter a valid email address.', false, null, null, ['field' => 'email']);
+            }
+            $out['email'] = trim($email);
+        }
+        $phone = $input['phone'] ?? null;
+        if (is_string($phone) && trim($phone) !== '') {
+            $out['phone'] = Validate::normalizePhone($phone) ?? throw new FoxLoginError(
+                0,
+                FoxLoginError::INVALID_PHONE,
+                'Enter the phone number with its country code, such as +905321234567.',
+                false,
+                null,
+                null,
+                ['field' => 'phone']
+            );
+        }
+        $username = $input['username'] ?? null;
+        if (is_string($username) && trim($username) !== '') {
+            if (!Validate::isValidUsername($username)) {
+                throw new FoxLoginError(0, FoxLoginError::INVALID_USERNAME, 'A username is 3 to 32 characters: letters, digits, _ . and -.', false, null, null, ['field' => 'username']);
+            }
+            $out['username'] = trim($username);
+        }
+        return $out;
+    }
+
+    /**
+     * The value a verify / steps call names: `email`, `phone` or `identifier` (what the user
+     * typed), with the host of its region.
+     *
+     * @param array<string, mixed> $input
+     * @return array{0: array{email?: string, phone?: string, identifier?: string}, 1: string}
+     */
+    private function namedValue(array $input): array
+    {
+        if (is_string($input['email'] ?? null) && trim($input['email']) !== '') {
+            return [['email' => $input['email']], $this->hostForEmail($input['email'])];
+        }
+        if (is_string($input['phone'] ?? null) && trim($input['phone']) !== '') {
+            $phone = Validate::normalizePhone($input['phone']) ?? trim($input['phone']);
+            return [['phone' => $phone], $this->hostForPhone($phone)];
+        }
+        if (is_string($input['identifier'] ?? null) && trim($input['identifier']) !== '') {
+            return [['identifier' => trim($input['identifier'])], $this->hostForIdentifier($input['identifier'])];
+        }
+        throw self::missingIdentifier();
+    }
+
+    private static function missingIdentifier(): FoxLoginError
+    {
+        return new FoxLoginError(0, FoxLoginError::MISSING_IDENTIFIER, 'Give an email address, a phone number or a username.', false, null, null, ['field' => 'identifier']);
+    }
+
+    /** Users do not choose labels: a sign-up with labels is refused before anything is sent. */
+    private static function refuseLabels(mixed $labels): void
+    {
+        if ($labels !== null && $labels !== []) {
+            throw new FoxLoginError(
+                0,
+                FoxLoginError::LABELS_NOT_ALLOWED,
+                'Users do not choose labels. Set them from your backend with FoxLoginServer::setLabels().',
+                false,
+                null,
+                null,
+                ['field' => 'labels']
+            );
+        }
+    }
+
+    /**
+     * Remembers the host a sign-up went to for each value it gave, so the verify call goes there.
+     *
+     * @param array{email?: string, phone?: string, username?: string, identifier?: string} $values
+     */
+    private function rememberHost(array $values, string $host): void
+    {
+        if (isset($values['email'])) {
+            $this->emailHosts[strtolower(trim($values['email']))] = $host;
+        }
+        if (isset($values['phone'])) {
+            $this->emailHosts['phone:' . $values['phone']] = $host;
+        }
+        if (isset($values['identifier'])) {
+            $typed = trim($values['identifier']);
+            if (str_contains($typed, '@')) {
+                $this->emailHosts[strtolower($typed)] = $host;
+            } else {
+                $this->emailHosts['identifier:' . strtolower($typed)] = $host;
+            }
+        }
+    }
+
+    /**
+     * Posts a sign-up step to the region of `country`, following one `409 wrong_region`.
+     *
+     * @param array<string, mixed> $body
+     * @return array{0: array<string, mixed>|null, 1: string}
+     */
+    private function postToCountry(string $path, array $body, string $country): array
+    {
+        $host = $this->hostOf($this->regionForCountry($country));
+        try {
+            $result = $this->post($path, $body, $host);
+        } catch (FoxLoginError $e) {
+            $host = $this->wrongRegionHost($e) ?? throw $e;
+            $result = $this->post($path, $body, $host);
+        }
+        return [$result, $host];
+    }
+
+    /** Whether an answer is a sign-in result (a session, a second step or requirements). */
+    private static function isOutcome(?array $data): bool
+    {
+        return is_array($data)
+            && (isset($data['user']) || isset($data['mfa_token']) || isset($data['requirements_token'])
+                || in_array($data['status'] ?? null, ['requirements', 'mfa_required', 'mfa_setup_required'], true));
+    }
+
+    /**
+     * One-call sign-up with the application's identifiers (`getAppConfig()->identifiers`):
+     * `email`, `phone` (international format) and/or `username`, at least one (`password` where
+     * the application signs in with passwords). `profile` holds the values of the application's
+     * user fields; the sign-up goes to the region of `country`.
+     *
+     * With an email or a phone a code goes to it (to the email when both are given): resolves
+     * to `['status' => 'verification_sent', 'channel' => 'email'|'phone']` (`channel` when the
+     * server sends it), also when the value already has an account; then `verifySignUp()`. With
+     * a username only the account is made at once: the sign-in result, like `signIn()`.
+     *
+     * Rejected before anything is sent, with status 0 and `getDetails()['field']`: no identifier
+     * (`missing_identifier`), a malformed email (`invalid_email`), phone (`invalid_phone`),
+     * username (`invalid_username`) or profile phone (`invalid_field`), and any `labels`
+     * (`labels_not_allowed`: users do not choose labels; set them from your backend).
+     *
+     * @param array{email?: string, phone?: string, username?: string, password?: string, country: string, name?: string, profile?: array<string, mixed>} $input
+     * @return array{status: 'verification_sent', channel?: string}|array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function signUp(array $input): array
     {
-        if (!Validate::isValidEmail((string) ($input['email'] ?? ''))) {
-            throw new FoxLoginError(0, 'invalid_email', 'Enter a valid email address.', false, null, null, ['field' => 'email']);
+        self::refuseLabels($input['labels'] ?? null);
+        $body = self::identifierFields($input);
+        if ($body === []) {
+            throw self::missingIdentifier();
         }
-        $phone = $input['profile']['phone'] ?? null;
-        if (is_string($phone) && trim($phone) !== '' && Validate::normalizePhone($phone) === null) {
-            throw Support::invalidPhone();
+        Support::checkProfilePhone(is_array($input['profile'] ?? null) ? $input['profile'] : null);
+        foreach (['password', 'name', 'profile'] as $key) {
+            if (isset($input[$key])) {
+                $body[$key] = $input[$key];
+            }
         }
+        $body['country'] = (string) $input['country'];
 
         // The user is stored in their country's region: send the sign-up to that region's host.
-        $host = $this->hostOf($this->regionForCountry((string) $input['country']));
-        try {
-            $result = $this->post('/v1/client/sign_up', $input, $host);
-        } catch (FoxLoginError $e) {
-            $wrongHost = $e->getDetails()['host'] ?? null;
-            if ($e->getErrorCode() !== 'wrong_region' || !is_string($wrongHost)) {
-                throw $e;
-            }
-            $region = strtoupper((string) ($e->getDetails()['region'] ?? ''));
-            $host = $this->hostOverrides[$region] ?? rtrim($wrongHost, '/');
-            $result = $this->post('/v1/client/sign_up', $input, $host);
+        [$result, $host] = $this->postToCountry('/v1/client/sign_up', $body, (string) $input['country']);
+        $this->rememberHost($body, $host);
+        if (self::isOutcome($result)) {
+            /** @var array<string, mixed> $result */
+            return $this->outcome($result, $host);
         }
-        $this->emailHosts[strtolower(trim((string) $input['email']))] = $host;
-        /** @var array{status: string} $result */
-        $result = is_array($result) && isset($result['status']) ? $result : ['status' => 'verification_sent'];
-        return $result;
+        return self::sent($result);
+    }
+
+    /**
+     * @param array<string, mixed>|null $result
+     * @return array{status: string, channel?: string}
+     */
+    private static function sent(?array $result): array
+    {
+        $out = Support::status($result, 'verification_sent');
+        if (is_string($result['channel'] ?? null)) {
+            $out['channel'] = $result['channel'];
+        }
+        return $out;
+    }
+
+    /**
+     * A guest account: nothing but a country (plus optional `name` and `profile`); the user
+     * gets a random username `guest-xxxxx` and is signed in. They can add an email or a phone
+     * later (`Identifiers::startIdentifierChange()`). Needs guests turned on for the application
+     * (`getAppConfig()->guestEnabled()`), else `403 guest_disabled`.
+     *
+     * @param array{country: string, name?: string, profile?: array<string, mixed>} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    public function signUpAsGuest(array $input): array
+    {
+        self::refuseLabels($input['labels'] ?? null);
+        Support::checkProfilePhone(is_array($input['profile'] ?? null) ? $input['profile'] : null);
+        $body = ['country' => (string) $input['country']];
+        foreach (['name', 'profile'] as $key) {
+            if (isset($input[$key])) {
+                $body[$key] = $input[$key];
+            }
+        }
+        [$result, $host] = $this->postToCountry('/v1/client/sign_up/guest', $body, (string) $input['country']);
+        return $this->outcome($result ?? [], $host);
     }
 
     /**
      * @internal Used by the feature units; not part of the public API.
      *
-     * Posts a sign-in-shaped request and returns either the signed-in user (stored) or a
-     * second-factor step (nothing stored): `mfa_required` (ask for the code, then `verifyMfa()`)
-     * or `mfa_setup_required` (the application requires 2FA and the user has none yet: show
-     * `Mfa::setupTotp($fox, ['mfaToken' => ...])`, then `Mfa::enableTotp($fox, ['code' => ..., 'mfaToken' => ...])`
-     * signs in).
-     *
-     * Both second-factor steps carry `factors` when the server sends them: what the user has
-     * (`totp`, `sms`, `passkey`), or may set up. Older servers leave it out.
+     * Posts a sign-in-shaped request and returns its result (see `outcome()`).
      *
      * @param array<string, mixed> $body
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function completeSignIn(string $path, array $body, ?string $host = null): array
     {
         $host ??= $this->entryHost();
-        $data = $this->post($path, $body, $host) ?? [];
+        return $this->outcome($this->post($path, $body, $host) ?? [], $host);
+    }
+
+    /**
+     * @internal Used by the feature units; not part of the public API.
+     *
+     * A sign-in answer as the SDK returns it: the signed-in user (stored), a second-factor step
+     * (nothing stored): `mfa_required` (ask for the code, then `verifyMfa()`) or
+     * `mfa_setup_required` (the application requires 2FA and the user has none yet: show
+     * `Mfa::setupTotp($fox, ['mfaToken' => ...])`, then
+     * `Mfa::enableTotp($fox, ['code' => ..., 'mfaToken' => ...])` signs in), or `requirements`:
+     * the sign-in still owes something (`data_required`: fill in `details['fields']` /
+     * `details['identifiers']`; `verification_required`: verify `details['verify']`;
+     * `mfa_setup_required`). A requirements answer is **not** a signed-in session: nothing is
+     * stored as one, `getToken()` stays null; its restricted token is kept for `getProfile()`,
+     * `updateProfile()`, the identifier calls and `completeRequirements()`.
+     *
+     * Both second-factor steps carry `factors` when the server sends them: what the user has
+     * (`totp`, `sms`, `passkey`), or may set up. Older servers leave it out.
+     *
+     * @param array<string, mixed> $data
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    public function outcome(array $data, string $host): array
+    {
         $status = $data['status'] ?? null;
         if ($status === 'mfa_required' || $status === 'mfa_setup_required') {
             $mfaToken = (string) $data['mfa_token'];
@@ -705,34 +987,216 @@ class FoxLoginFrontend
             }
             return $result;
         }
+        if (self::isRequirements($data)) {
+            return $this->holdRequirements($data, $host);
+        }
         $session = Session::fromArray($data);
         // The session belongs to the user's region (a Google sign-up may be created elsewhere).
         $sessionHost = $session->user->region !== '' ? $this->hostOf($session->user->region) : $host;
+        $this->dropPending();
         $this->save($session->user, $session->tokens, $sessionHost);
         return ['status' => 'signed_in', 'user' => $session->user];
     }
 
     /**
-     * @param array{email: string, code: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     * Whether a sign-in answer is `status: requirements` (a restricted session): never stored
+     * as signed in.
+     *
+     * @param array<string, mixed> $data
      */
-    public function verifySignUp(array $input): array
+    public static function isRequirements(array $data): bool
     {
-        return $this->completeSignIn('/v1/client/sign_up/verify', $input, $this->hostForEmail($input['email']));
+        return ($data['status'] ?? null) === 'requirements'
+            || (is_string($data['requirements_token'] ?? null) && $data['requirements_token'] !== '');
     }
 
     /**
-     * Password sign-in. `identifier` (since 0.11) is the email, or the username where the
-     * application's `sign_in.username` is on; `email` keeps working. A wrong or unknown
-     * username answers like a wrong password (`401 invalid_credentials`).
+     * @param array<string, mixed> $data
+     * @return array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    private function holdRequirements(array $data, string $host): array
+    {
+        $token = is_string($data['requirements_token'] ?? null) && $data['requirements_token'] !== ''
+            ? $data['requirements_token']
+            : (string) ($data['access_token'] ?? '');
+        $expiresIn = (int) ($data['expires_in'] ?? 0);
+        $user = is_array($data['user'] ?? null) && isset($data['user']['id']) ? User::fromArray($data['user']) : null;
+        $this->pending = [
+            'token' => $token,
+            'refresh_token' => is_string($data['refresh_token'] ?? null) ? $data['refresh_token'] : null,
+            'host' => $user !== null && $user->region !== '' ? $this->hostOf($user->region) : $host,
+            'user' => $user,
+            'expires_at' => (int) (microtime(true) * 1000) + $expiresIn * 1000,
+            'requirements' => self::strings($data['requirements'] ?? null),
+            'details' => self::requirementDetails($data['details'] ?? null),
+        ];
+        $this->persistPending();
+        return [
+            'status' => 'requirements',
+            'requirements' => $this->pending['requirements'],
+            'details' => $this->pending['details'],
+            'requirementsToken' => $token,
+            'expiresIn' => $expiresIn,
+            'user' => $user,
+        ];
+    }
+
+    private function dropPending(): void
+    {
+        if ($this->pending !== null) {
+            $this->pending = null;
+            $this->persistPending();
+        }
+    }
+
+    /**
+     * The sign-in that still owes something, as the last `requirements` result returned it
+     * (`requirementsToken`, `requirements`, `details`, `user`); null when none is waiting.
+     *
+     * @return array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}|null
+     */
+    public function pendingRequirements(): ?array
+    {
+        $p = $this->pending;
+        if ($p === null) {
+            return null;
+        }
+        return [
+            'status' => 'requirements',
+            'requirements' => $p['requirements'],
+            'details' => $p['details'],
+            'requirementsToken' => $p['token'],
+            'expiresIn' => max(0, intdiv($p['expires_at'] - (int) (microtime(true) * 1000), 1000)),
+            'user' => $p['user'],
+        ];
+    }
+
+    /** The restricted token of the sign-in that still owes something, or null. */
+    public function requirementsToken(): ?string
+    {
+        return $this->pending['token'] ?? null;
+    }
+
+    /**
+     * Once what a `requirements` result asked for is done (profile filled in with
+     * `updateProfile()`, an identifier verified with the identifier calls), finishes the
+     * sign-in: `POST /v1/client/requirements/complete` with the restricted token. Returns the
+     * sign-in result (the session is stored on `signed_in`), or `requirements` again; a server
+     * that still sees something owed answers `403 requirements_pending` (`getDetails()` names
+     * what). `requirementsToken` overrides the kept token. Throws `signed_out` (401) when no
+     * sign-in is waiting.
+     *
+     * @param array{requirementsToken?: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    public function completeRequirements(array $input = []): array
+    {
+        $token = $input['requirementsToken'] ?? $this->pending['token'] ?? null;
+        if (!is_string($token) || $token === '') {
+            throw new FoxLoginError(401, 'signed_out', 'No sign-in is waiting for requirements.');
+        }
+        $host = $this->pending['host'] ?? $this->entryHost();
+        $data = $this->http->request(
+            'POST',
+            $host . '/v1/client/requirements/complete',
+            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $token],
+            []
+        ) ?? [];
+        return $this->outcome($data, $host);
+    }
+
+    /**
+     * @internal Used by the feature units; not part of the public API.
+     *
+     * A call with the signed-in user's access token at their region, or, while a sign-in
+     * waits for requirements, with its restricted token at the host that issued it. Throws
+     * `signed_out` (401) with neither.
+     *
+     * @param array<string, mixed>|null $body
+     * @return array<string, mixed>|null
+     */
+    public function bearerCall(string $method, string $path, ?array $body = null): ?array
+    {
+        $token = $this->getToken();
+        if ($token !== null) {
+            return $this->atAccountHost($method, $path, $body, $token);
+        }
+        $pending = $this->pending;
+        if ($pending === null) {
+            throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
+        }
+        return $this->http->request(
+            $method,
+            $pending['host'] . $path,
+            ['X-Fox-Publishable-Key' => $this->key, 'Authorization' => 'Bearer ' . $pending['token']],
+            $body
+        );
+    }
+
+    /**
+     * @internal Keeps the user a call returned as the signed-in (or waiting) user.
+     */
+    public function replaceUser(User $user): void
+    {
+        if ($this->session !== null) {
+            $this->session['user'] = $user;
+            $this->persist();
+            $this->emit();
+        } elseif ($this->pending !== null) {
+            $this->pending['user'] = $user;
+            $this->persistPending();
+        }
+    }
+
+    /**
+     * Stores the restricted sign-in a second-factor answer turned into and throws
+     * `403 requirements_pending` (`getDetails()`: `requirements`, `details`,
+     * `requirementsToken`): the call that expected a session cannot return one.
+     *
+     * @param array<string, mixed> $data
+     */
+    private function requirementsInstead(array $data, string $host): FoxLoginError
+    {
+        $held = $this->holdRequirements($data, $host);
+        return new FoxLoginError(
+            403,
+            FoxLoginError::REQUIREMENTS_PENDING,
+            'The sign-in still has requirements to meet; see pendingRequirements().',
+            false,
+            null,
+            null,
+            ['requirements' => $held['requirements'], 'details' => $held['details'], 'requirementsToken' => $held['requirementsToken']]
+        );
+    }
+
+    /**
+     * With an `email` or a `phone`: the code sent to it creates the account (sent by
+     * `signUp()`). `identifier` (what the user typed) works too.
+     *
+     * @param array{email?: string, phone?: string, identifier?: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    public function verifySignUp(array $input): array
+    {
+        [$named, $host] = $this->namedValue($input);
+        return $this->completeSignIn('/v1/client/sign_up/verify', $named + ['code' => $input['code']], $host);
+    }
+
+    /**
+     * Password sign-in. `identifier` is what the user typed in the sign-in box: an email, a
+     * phone number or a username (Fox Login decides which, with the application's default
+     * calling code); `email` keeps working. A wrong or unknown identifier answers like a wrong
+     * password (`401 invalid_credentials`). A value the account has not verified yet signs in
+     * as `requirements` (`verification_required`): a code went to it.
      *
      * ```php
      * $fox->signIn(['identifier' => 'ece', 'password' => '…']);
+     * $fox->signIn(['identifier' => '+905321234567', 'password' => '…']);
      * $fox->signIn(['email' => 'ece@example.com', 'password' => '…']);
      * ```
      *
      * @param array{email: string, password: string}|array{identifier: string, password: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function signIn(array $input): array
     {
@@ -740,24 +1204,18 @@ class FoxLoginFrontend
             return $this->completeSignIn('/v1/client/sign_in', $input, $this->hostForEmail($input['email']));
         }
         $identifier = (string) $input['identifier'];
-        if (str_contains($identifier, '@')) {
-            $host = $this->hostForEmail($identifier);
-        } elseif ($this->appConfigOrNull()?->usernameSignIn() === true) {
-            $host = $this->hostForUsername($identifier);
-        } else {
-            $host = $this->entryHost();
-        }
         return $this->completeSignIn(
             '/v1/client/sign_in',
             ['identifier' => $identifier, 'password' => $input['password']],
-            $host
+            $this->hostForIdentifier($identifier)
         );
     }
 
     /**
      * Second step when a sign-in-shaped call returned `mfa_required`: a TOTP, recovery or SMS
      * code. `factor` names it (`totp`, `recovery`, or `sms` after `Mfa::sendMfaSmsCode()`); left out,
-     * the server decides. Stores the session.
+     * the server decides. Stores the session. When the sign-in still owes something it is kept
+     * as `pendingRequirements()` and `403 requirements_pending` is thrown (never a session).
      *
      * @param array{mfaToken: string, code: string, factor?: string} $input
      */
@@ -771,6 +1229,10 @@ class FoxLoginFrontend
         }
         $data = $this->post('/v1/client/sign_in/mfa', $body, $host) ?? [];
         unset($this->mfaHosts[$input['mfaToken']]);
+        if (self::isRequirements($data)) {
+            throw $this->requirementsInstead($data, $host);
+        }
+        $this->dropPending();
         $session = Session::fromArray($data);
         $this->save($session->user, $session->tokens, $host);
         return $session->user;
@@ -798,56 +1260,101 @@ class FoxLoginFrontend
     }
 
     /**
-     * Emails a sign-in code. Always resolves to `['status' => 'code_sent']`.
+     * Sends a sign-in code. With `identifier` (what the user typed: an email gets an email code,
+     * a phone number an SMS) it goes to `POST /v1/client/sign_in/code`; with `email` to the
+     * email-code endpoint as before. Always resolves to `['status' => 'code_sent']`, also when
+     * no account has the value.
      *
-     * @param array{email: string} $input
+     * @param array{email: string}|array{identifier: string} $input
      * @return array{status: string}
      */
     public function sendSignInCode(array $input): array
     {
+        if (isset($input['identifier'])) {
+            $identifier = trim((string) $input['identifier']);
+            $result = $this->post('/v1/client/sign_in/code', ['identifier' => $identifier], $this->hostForIdentifier($identifier));
+            return Support::status($result, 'code_sent');
+        }
         /** @var array{status: string} $result */
         $result = $this->post('/v1/client/sign_in/email_code', $input, $this->hostForEmail($input['email'])) ?? [];
         return $result;
     }
 
     /**
-     * Signs in with the emailed code (passwordless).
+     * Signs in with the code `sendSignInCode(['identifier' => …])` sent (email or SMS).
      *
-     * @param array{email: string, code: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     * @param array{identifier: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
+     */
+    public function verifySignInCode(array $input): array
+    {
+        $identifier = trim((string) $input['identifier']);
+        return $this->completeSignIn(
+            '/v1/client/sign_in/code/verify',
+            ['identifier' => $identifier, 'code' => $input['code']],
+            $this->hostForIdentifier($identifier)
+        );
+    }
+
+    /**
+     * Signs in with the emailed code (passwordless). With `identifier` in place of `email` it is
+     * `verifySignInCode()`.
+     *
+     * @param array{email: string, code: string}|array{identifier: string, code: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function signInWithCode(array $input): array
     {
+        if (isset($input['identifier'])) {
+            return $this->verifySignInCode(['identifier' => (string) $input['identifier'], 'code' => $input['code']]);
+        }
         return $this->completeSignIn('/v1/client/sign_in/email_code/verify', $input, $this->hostForEmail($input['email']));
     }
 
     /**
-     * Emails a password reset. When the application resets by link
+     * Starts a password reset for `email`, or `identifier` (what the user typed: an email, or a
+     * phone number, which gets an SMS code). When the application resets by link
      * (`getAppConfig()->passwordReset['method'] === 'link'`), the email links to `redirectUrl`
      * (one of the application's redirect URLs) with a `prt_…` token: read it there and call
      * `confirmPasswordResetLink()`. Resolves to `code_sent` (or `link_sent`).
      *
-     * @param array{email: string, redirectUrl?: string} $input
+     * @param array{email: string, redirectUrl?: string}|array{identifier: string, redirectUrl?: string} $input
      * @return array{status: string}
      */
     public function startPasswordReset(array $input): array
     {
-        $body = ['email' => $input['email']];
+        if (isset($input['identifier'])) {
+            $identifier = trim((string) $input['identifier']);
+            $body = ['identifier' => $identifier];
+            $host = $this->hostForIdentifier($identifier);
+        } else {
+            $body = ['email' => $input['email']];
+            $host = $this->hostForEmail($input['email']);
+        }
         if (($input['redirectUrl'] ?? '') !== '') {
             $body['redirect_url'] = $input['redirectUrl'];
         }
-        $result = $this->post('/v1/client/password_reset', $body, $this->hostForEmail($input['email']));
+        $result = $this->post('/v1/client/password_reset', $body, $host);
         return Support::status($result, 'code_sent');
     }
 
     /**
-     * Sets the new password with the emailed code, ends all other sessions and signs in.
+     * Sets the new password with the code (`email` or `identifier`, as the reset started), ends
+     * all other sessions and signs in.
      *
-     * @param array{email: string, code: string, password: string} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
+     * @param array{email: string, code: string, password: string}|array{identifier: string, code: string, password: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function confirmPasswordReset(array $input): array
     {
+        if (isset($input['identifier'])) {
+            $identifier = trim((string) $input['identifier']);
+            return $this->completeSignIn(
+                '/v1/client/password_reset/confirm',
+                ['identifier' => $identifier, 'code' => $input['code'], 'password' => $input['password']],
+                $this->hostForIdentifier($identifier)
+            );
+        }
         return $this->completeSignIn('/v1/client/password_reset/confirm', $input, $this->hostForEmail($input['email']));
     }
 
@@ -892,6 +1399,14 @@ class FoxLoginFrontend
         }
         try {
             $data = $this->atAccountHost('POST', '/v1/client/token', ['refresh_token' => $session['refresh_token']], null) ?? [];
+            if (self::isRequirements($data)) {
+                // The account owes something now (e.g. a field became required): not signed
+                // in any more until it is done.
+                $host = $this->sessionHost();
+                $this->clear();
+                $this->holdRequirements($data + ['user' => $session['user']->toArray()], $host);
+                return null;
+            }
             $tokens = TokenPair::fromArray($data);
             $this->save($session['user'], $tokens);
             return $tokens->accessToken;
@@ -906,7 +1421,8 @@ class FoxLoginFrontend
 
     /**
      * The signed-in user, fresh from the server, with their profile. Updates the stored user.
-     * Throws `signed_out` (401) when nobody is signed in.
+     * Also works while a sign-in waits for requirements (with its restricted token). Throws
+     * `signed_out` (401) when nobody is signed in.
      */
     public function getProfile(): User
     {
@@ -916,8 +1432,11 @@ class FoxLoginFrontend
     /**
      * The signed-in user changes their own details: `name` and the application's user fields
      * marked "user can edit". `null` (or `''`) removes a value unless the field is required.
-     * Errors: `field_not_editable`, `missing_field`, `invalid_field` (400), `field_taken` (409);
-     * `getDetails()['field']` names the field. Updates the stored user.
+     * Errors: `field_not_editable`, `missing_field`, `invalid_field` (400), `field_taken` (409),
+     * `identifier_change_required` (409: email, phone and username change through
+     * `Identifiers::startIdentifierChange()`); `getDetails()['field']` names the field. Updates
+     * the stored user. While a sign-in waits for `data_required`, this fills in what it owes;
+     * then call `completeRequirements()`.
      *
      * ```php
      * $fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]);
@@ -942,17 +1461,9 @@ class FoxLoginFrontend
      */
     private function profileRequest(string $method, ?array $body): User
     {
-        $token = $this->getToken();
-        if ($token === null) {
-            throw new FoxLoginError(401, 'signed_out', 'Sign in first.');
-        }
-        $data = $this->atAccountHost($method, '/v1/client/profile', $body, $token) ?? [];
+        $data = $this->bearerCall($method, '/v1/client/profile', $body) ?? [];
         $user = User::fromArray($data);
-        if ($this->session !== null) {
-            $this->session['user'] = $user;
-            $this->persist();
-            $this->emit();
-        }
+        $this->replaceUser($user);
         return $user;
     }
 
@@ -1003,68 +1514,89 @@ class FoxLoginFrontend
 
 
     /**
-     * Sign-up in steps, step 1: emails a code to the address. Always resolves to
-     * `['status' => 'verification_sent']`, also when the address already has an account. Goes to
-     * the region of `country` (following one `wrong_region` answer). A malformed email throws
-     * `invalid_email` (status 0) before anything is sent.
+     * Sign-up in steps, step 1: sends a code to `email` or `phone` (or `identifier`, what the
+     * user typed). Always resolves to `['status' => 'verification_sent']` (with `channel` when
+     * the server sends it), also when the value already has an account. Goes to the region of
+     * `country` (following one `wrong_region` answer). A malformed email or phone throws
+     * `invalid_email` / `invalid_phone` (status 0) before anything is sent. A username-only
+     * sign-up needs no code: call `completeSignUp()` with `username` and `country` directly.
      *
-     * @param array{email: string, country: string} $input
-     * @return array{status: string}
+     * @param array{email?: string, phone?: string, identifier?: string, country: string} $input
+     * @return array{status: string, channel?: string}
      */
     public function startSignUp(array $input): array
     {
-        $email = (string) ($input['email'] ?? '');
-        if (!Validate::isValidEmail($email)) {
-            throw new FoxLoginError(0, 'invalid_email', 'Enter a valid email address.', false, null, null, ['field' => 'email']);
+        $body = array_intersect_key(self::identifierFields($input), ['email' => true, 'phone' => true]);
+        if ($body === [] && is_string($input['identifier'] ?? null) && trim($input['identifier']) !== '') {
+            $body = ['identifier' => trim($input['identifier'])];
         }
-        $body = ['email' => $email, 'country' => (string) $input['country']];
-        $host = $this->hostOf($this->regionForCountry((string) $input['country']));
-        try {
-            $result = $this->post('/v1/client/sign_up/start', $body, $host);
-        } catch (FoxLoginError $e) {
-            $host = $this->wrongRegionHost($e) ?? throw $e;
-            $result = $this->post('/v1/client/sign_up/start', $body, $host);
+        if ($body === []) {
+            throw self::missingIdentifier();
         }
-        $this->emailHosts[strtolower(trim($email))] = $host;
-        return Support::status($result, 'verification_sent');
+        $body['country'] = (string) $input['country'];
+        [$result, $host] = $this->postToCountry('/v1/client/sign_up/start', $body, (string) $input['country']);
+        $this->rememberHost($body, $host);
+        return self::sent($result);
     }
 
     /**
-     * Step 2 (optional): is the emailed code right? Resolves to `['status' => 'code_valid']`; the
-     * code stays usable for `completeSignUp()`. A wrong code throws.
+     * Step 2 (optional): is the code right? Resolves to `['status' => 'code_valid']`; the code
+     * stays usable for `completeSignUp()`. A wrong code throws.
      *
-     * @param array{email: string, code: string} $input
+     * @param array{email?: string, phone?: string, identifier?: string, code: string} $input
      * @return array{status: string}
      */
     public function checkSignUpCode(array $input): array
     {
-        $result = $this->post(
-            '/v1/client/sign_up/code',
-            ['email' => $input['email'], 'code' => $input['code']],
-            $this->hostForEmail($input['email'])
-        );
+        [$named, $host] = $this->namedValue($input);
+        $result = $this->post('/v1/client/sign_up/code', $named + ['code' => $input['code']], $host);
         return Support::status($result, 'code_valid');
     }
 
     /**
-     * Step 3: creates the account with the code and the password (plus `name` and the values of
-     * the application's user fields in `profile`) and signs in. A malformed profile phone throws
-     * `invalid_field` (status 0) before anything is sent.
+     * Step 3: creates the account with the code (plus `password`, `username`, `name` and the
+     * values of the application's user fields in `profile`) and signs in. Name the value the
+     * code went to with `email`, `phone` or `identifier`. A username-only sign-up sends no code:
+     * `username` and `country` (required then) and no email/phone. A malformed profile phone or
+     * username throws (status 0) before anything is sent.
      *
-     * @param array{email: string, code: string, password: string, name?: string, profile?: array<string, mixed>} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     * @param array{email?: string, phone?: string, identifier?: string, code?: string, password?: string, username?: string, name?: string, profile?: array<string, mixed>, country?: string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
      */
     public function completeSignUp(array $input): array
     {
-        Support::checkProfilePhone($input['profile'] ?? null);
-        $body = ['email' => $input['email'], 'code' => $input['code'], 'password' => $input['password']];
-        if (isset($input['name'])) {
-            $body['name'] = $input['name'];
+        self::refuseLabels($input['labels'] ?? null);
+        Support::checkProfilePhone(is_array($input['profile'] ?? null) ? $input['profile'] : null);
+        $username = array_intersect_key(self::identifierFields(['username' => $input['username'] ?? null]), ['username' => true]);
+        $hasChannel = array_filter(
+            [$input['email'] ?? null, $input['phone'] ?? null, $input['identifier'] ?? null],
+            static fn ($v): bool => is_string($v) && trim($v) !== ''
+        ) !== [];
+        if ($hasChannel) {
+            [$body, $host] = $this->namedValue($input);
+        } elseif ($username !== []) {
+            if (!isset($input['country'])) {
+                throw new FoxLoginError(0, 'missing_field', 'country: a username-only sign-up needs the country.', false, null, null, ['field' => 'country']);
+            }
+            $body = [];
+            $host = $this->hostOf($this->regionForCountry((string) $input['country']));
+        } else {
+            throw self::missingIdentifier();
         }
-        if (isset($input['profile'])) {
-            $body['profile'] = $input['profile'];
+        $body += $username;
+        foreach (['code', 'password', 'name', 'profile', 'country'] as $key) {
+            if (isset($input[$key])) {
+                $body[$key] = $input[$key];
+            }
         }
-        return $this->completeSignIn('/v1/client/sign_up/complete', $body, $this->hostForEmail($input['email']));
+        if ($hasChannel) {
+            return $this->completeSignIn('/v1/client/sign_up/complete', $body, $host);
+        }
+        try {
+            return $this->completeSignIn('/v1/client/sign_up/complete', $body, $host);
+        } catch (FoxLoginError $e) {
+            return $this->completeSignIn('/v1/client/sign_up/complete', $body, $this->wrongRegionHost($e) ?? throw $e);
+        }
     }
 
 
@@ -1102,6 +1634,7 @@ class FoxLoginFrontend
     {
         $session = $this->session;
         $host = $this->sessionHost();
+        $this->dropPending();
         $this->clear();
         if ($session !== null) {
             try {
@@ -1148,6 +1681,10 @@ class FoxLoginFrontend
     {
         $host = $this->mfaHost($mfaToken);
         unset($this->mfaHosts[$mfaToken]);
+        if (self::isRequirements($data)) {
+            throw $this->requirementsInstead($data, $host);
+        }
+        $this->dropPending();
         $session = Session::fromArray($data);
         $this->save($session->user, $session->tokens, $host);
         return $session->user;

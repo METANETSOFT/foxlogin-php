@@ -105,7 +105,8 @@ $fox->signOut();
 
 `signIn()`, `verifySignUp()`, `signInWithCode()` and `confirmPasswordReset()` all return this
 same `['status' => 'signed_in', 'user' => User]` or `['status' => 'mfa_required', 'mfaToken' =>
-string]` shape — `mfa_required` means nothing was stored yet, and `verifyMfa()` finishes it.
+string]` shape — `mfa_required` means nothing was stored yet, and `verifyMfa()` finishes it. A
+third status, `requirements`, is described below.
 
 Passwordless sign-in and password reset are also available:
 
@@ -162,6 +163,91 @@ $fox->locate(['username' => 'ece']); // ['region' => 'TR', 'host' => 'https://tr
 An identifier without `@` is located as a username (only when `sign_in.username` is on), so the
 request goes to the region of that account. A wrong or unknown username answers like a wrong
 password: `401 invalid_credentials`.
+
+### Email, phone or username (flexible identifiers)
+
+An application chooses which identifiers its users have: `email`, `phone` (international
+format) and `username`, each `required`, `optional` or `off`, and whether guests may sign up.
+`User::$email` can be `null`; `User::$phone`, `$phoneVerified`, `$username` and `$identifiers`
+(a list of `FoxLogin\Identifier`) hold the rest, and `$user->displayIdentifier()` picks one to
+show.
+
+```php
+$app = $fox->getAppConfig();
+$app->identifierMode('phone');   // 'required' | 'optional' | 'off' ("on" is read as "optional")
+$app->guestEnabled();            // a "Continue as guest" button
+$app->defaultCallingCode();      // e.g. '90' to prefill the phone input
+
+// Sign up with any identifier the application allows (at least one):
+$fox->signUp(['phone' => '+90 532 123 45 67', 'password' => $pw, 'country' => 'TR']);
+// -> ['status' => 'verification_sent', 'channel' => 'phone']
+$fox->verifySignUp(['phone' => '+905321234567', 'code' => '123456']);
+
+$fox->signUp(['username' => 'ece', 'password' => $pw, 'country' => 'TR']); // signed in at once
+$fox->signUpAsGuest(['country' => 'TR']);  // 403 guest_disabled when the application has no guests
+
+// One sign-in box: an email, a phone number or a username.
+$fox->signIn(['identifier' => $typed, 'password' => $pw]);
+$fox->sendSignInCode(['identifier' => $typed]);                     // /v1/client/sign_in/code
+$fox->verifySignInCode(['identifier' => $typed, 'code' => '123456']);
+$fox->startPasswordReset(['identifier' => $typed]);
+$fox->hostForIdentifier($typed);   // the host of the account's region
+```
+
+`signUp()` no longer takes `labels` (it throws `labels_not_allowed` before sending): labels are
+set by your backend, see "Let users choose a label" below. A missing identifier throws
+`missing_identifier`; a malformed one `invalid_email`, `invalid_phone` or `invalid_username`.
+The step-by-step sign-up (`startSignUp`, `checkSignUpCode`, `completeSignUp`) takes `email`,
+`phone` or `identifier` the same way.
+
+### Sign-ins that still owe something (`requirements`)
+
+When the application asks for a field or an identifier the user has not given yet (or one that
+must be verified), a sign-in answers `['status' => 'requirements', ...]` instead of
+`signed_in`. Nothing is stored as a session and `getToken()` stays `null`; the restricted token
+is kept apart and only works for the profile and identifier calls:
+
+```php
+$r = $fox->signIn(['identifier' => $typed, 'password' => $pw]);
+if ($r['status'] === 'requirements') {
+    // $r['requirements']: e.g. ['data_required', 'verification_required']
+    // $r['details']: ['fields' => [...], 'identifiers' => [...], 'verify' => [...]]
+    $fox->updateProfile(['profile' => ['company' => 'Anka']]);       // fill missing fields
+    $fox->startIdentifierChange(['action' => 'add', 'kind' => 'email', 'value' => $email]);
+    $done = $fox->completeRequirements();  // signed_in, or 403 requirements_pending
+}
+$fox->pendingRequirements(); // what is still owed (kept in the session storage), or null
+```
+
+`verifyMfa()` / `finishMfa()` throw `requirements_pending` when the second step ends in
+requirements (`getDetails()` holds `requirements`, `details` and `requirementsToken`); carry on
+with `completeRequirements()` as above.
+
+### Users manage their identifiers
+
+Adding, changing or removing an email, phone or username is a small flow: a code to the old
+value, a strong factor (authenticator, passkey or recovery code) and a code to the new value.
+Each call returns the change with its `steps`.
+
+```php
+$list = $fox->listIdentifiers();   // ['identifiers' => [Identifier...], 'factors' => [...], 'frozen' => bool]
+$c = $fox->startIdentifierChange(['action' => 'change', 'kind' => 'phone', 'identifierId' => 'idn_...', 'value' => '+905329999999']);
+$fox->submitOldCode($c['id'], '111111');
+$fox->submitFactor($c['id'], ['totp' => '123456']);       // or recoveryCode, or passkeyToken + credential
+$opts = $fox->passkeyOptionsForChange($c['id']);           // for a passkey factor
+$fox->resendIdentifierChangeCode($c['id']);
+$fox->confirmIdentifierChange($c['id'], ['code' => '222222']); // ['user' => User, 'identifiers' => [...]]
+$fox->cancelIdentifierChange($c['id']);
+$fox->makeIdentifierPrimary('idn_...');
+
+// From the "this wasn't me" email (no sign-in needed), then restore after signing in again:
+$fox->disputeIdentifierChange(['token' => $tokenFromEmail]);
+$fox->restoreIdentifierDispute($disputeId, ['totp' => '123456']);
+```
+
+Without an authenticator the server answers `403 strong_factor_required`
+(`getDetails()['factors']`); a frozen account answers `identifiers_frozen`. The same functions
+are in `FoxLogin\Frontend\Identifiers` for `FoxLoginFrontend`.
 
 ### Check input before sending
 
@@ -536,6 +622,57 @@ $admin->updateProvider('app_...', 'github', [
 ]);
 ```
 
+### Identifiers, labels and links
+
+```php
+// Any identifier, at least one; the email may be absent.
+$admin->createUser('app_...', ['phone' => '+905321234567', 'phoneVerified' => true, 'username' => 'ece', 'country' => 'TR']);
+$admin->updateUser('app_...', 'usr_tr_1', ['name' => 'Ece', 'profile' => ['company' => 'Anka']]);
+// Emails, phones and usernames are not changed with updateUser (409 identifier_change_required):
+$admin->listUserIdentifiers('app_...', 'usr_tr_1');
+$r = $admin->addUserIdentifier('app_...', 'usr_tr_1', ['kind' => 'email', 'value' => 'ece@anka.com.tr']);
+$admin->updateUserIdentifier('app_...', 'usr_tr_1', 'idn_...', ['primary' => true]);
+$admin->deleteUserIdentifier('app_...', 'usr_tr_1', 'idn_...');  // 409 last_identifier / required_identifier
+$admin->unfreezeUser('app_...', 'usr_tr_1');
+// Each returns ['status' => 'applied', 'identifier', 'identifiers', 'user'], or, when the user
+// must approve it first (202), ['status' => 'approval_requested', 'request' => [...]].
+
+$page = $admin->listUsers('app_...', ['emailVerified' => false, 'phoneVerified' => false, 'limit' => 50]);
+// data (User[]), nextCursor, hasMore, partial
+
+// A link you sent by email: check it still belongs to that user (410 link_stale otherwise).
+$admin->verifyLink($token, ['expectEmail' => 'ece@anka.com.tr', 'expectUserId' => 'usr_tr_1']);
+// -> ['valid' => true, 'userId' => 'usr_tr_1', 'identifier' => 'ece@anka.com.tr']
+```
+
+#### Recipe: let users choose a label
+
+Users cannot set their own labels at sign-up any more. When they should pick one (a store, a
+team, a plan), show the choices in your frontend and let your backend set it with the secret
+key, after checking the choice is allowed:
+
+```php
+// POST /choose-store on your backend, behind the token middleware
+$claims = TokenVerifier::verifyToken($bearer, ['applicationId' => 'app_...']);
+$store = $_POST['store'];
+if (!in_array($store, ['kadikoy', 'besiktas'], true)) {
+    http_response_code(400);
+    exit;
+}
+$labels = $admin->setLabels('app_...', $claims->sub, ['store' => $store]); // replaces all labels
+// The next refreshed token carries them: $claims->labels['store'].
+```
+
+`setLabels()` replaces the whole map (`[]` clears it) and returns the stored labels.
+
+### Tokens that still owe something
+
+A token issued while a sign-in still owes requirements carries a non-empty `req` claim.
+`TokenVerifier::verifyToken()` (and the remote `verifyToken()` of the server client) refuses it
+with `403 requirements_pending` (`getDetails()['requirements']`), so your API never treats such
+a user as signed in. Tokens now also carry `phoneNumber`, `phoneNumberVerified` and
+`preferredUsername`; `email` can be `null`.
+
 ### Laravel middleware
 
 ```php
@@ -566,6 +703,7 @@ class VerifyFoxLoginToken
             return response()->json(['error' => ['code' => $e->getErrorCode()]], $e->getStatus());
         }
 
+        // A token with requirements still owed is refused here as 403 requirements_pending.
         $request->attributes->set('foxlogin_claims', $claims);
         return $next($request);
     }
@@ -636,6 +774,12 @@ class). `TokenVerifier::verifyToken` uses the document too: the key sets of ever
 Every failed call throws `FoxLogin\FoxLoginError` with `getStatus()`, `getErrorCode()`,
 `getMessage()`, `isRetryable()`, `getRetryAfter()` (seconds, from `Retry-After`), `getRegion()`
 and `getDetails()` (e.g. `['user_id' => '...']` on `email_exists`).
+
+Compare codes with `$e->is(FoxLoginError::LINK_STALE)`. Constants for the identifier codes:
+`STRONG_FACTOR_REQUIRED`, `LINK_STALE`, `REQUIREMENTS_PENDING`, `IDENTIFIER_TAKEN`,
+`IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`, `IDENTIFIERS_FROZEN`,
+`LABELS_NOT_ALLOWED`, `GUEST_DISABLED`, `MISSING_IDENTIFIER`, `PLAN_LIMIT`,
+`CUSTOM_FIELD_NOT_DELETABLE`, `INVALID_EMAIL`, `INVALID_PHONE`, `INVALID_USERNAME`.
 
 ## Testing your own code against this SDK
 
