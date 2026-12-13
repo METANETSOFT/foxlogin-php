@@ -120,8 +120,11 @@ final class FoxLoginAdmin
      *   region: string,
      *   sector?: string,
      *   userCountries?: array<int, string>,
-     *   countryRestriction?: array{mode: string, countries: array<int, string>}
-     * } $input
+     *   countryRestriction?: array{mode: string, countries: array<int, string>},
+     *   tokenAlg?: 'EdDSA'|'ML-DSA-44',
+     *   token_alg?: 'EdDSA'|'ML-DSA-44'
+     * } $input `tokenAlg` (or `token_alg`, its API name) is the algorithm the application signs
+     *   its session tokens with: `EdDSA` (the default) or `ML-DSA-44`. Sent only when given.
      */
     public function createApplication(array $input): Application
     {
@@ -134,7 +137,72 @@ final class FoxLoginAdmin
         if (isset($input['countryRestriction'])) {
             $body['country_restriction'] = $input['countryRestriction'];
         }
+        $tokenAlg = $input['tokenAlg'] ?? $input['token_alg'] ?? null;
+        if ($tokenAlg !== null) {
+            $body['token_alg'] = $tokenAlg;
+        }
         return Application::fromArray($this->call('POST', '/applications', $body) ?? []);
+    }
+
+    /**
+     * Changes settings of an application; send only what changes. The body goes under the API's
+     * names (`sign_in`, `mfa`, `passkeys`, `hosted` are merged key by key, the others replace the
+     * stored value); `signIn` is accepted for `sign_in`.
+     *
+     * ```php
+     * // Users may sign in with their username (needs the `username` user field on,
+     * // else `400 username_field_off`).
+     * $admin->updateApplication('app_…', ['sign_in' => ['username' => true]]);
+     * ```
+     *
+     * @param array<string, mixed> $input
+     */
+    public function updateApplication(string $appId, array $input): Application
+    {
+        if (array_key_exists('signIn', $input)) {
+            $input['sign_in'] = $input['signIn'];
+            unset($input['signIn']);
+        }
+        return Application::fromArray($this->call('PATCH', '/applications/' . rawurlencode($appId), $input) ?? []);
+    }
+
+    /**
+     * Has Fox Login check a session token of the application (`POST …/tokens/verify`).
+     *
+     * **Server only.** Never call it from a browser or an app: a request carrying `Origin` or
+     * `Sec-Fetch-Site` is refused with `403 secret_key_in_browser`, and the key must not be
+     * there anyway. Local `TokenVerifier::verifyToken()` stays the default and is faster; this
+     * is the fallback for tokens PHP cannot verify locally (ML-DSA-44, which PHP has no
+     * maintained implementation of). Needs the `users:read` scope. Like local verification it
+     * does not check whether the session was revoked. An invalid token throws `401
+     * invalid_token`.
+     *
+     * ```php
+     * $r = $admin->verifyToken('app_…', $accessToken);
+     * $r['claims']->sub; // usr_eu_…
+     * ```
+     *
+     * @return array{valid: true, alg: string, claims: SessionClaims}
+     */
+    public function verifyToken(string $appId, string $token): array
+    {
+        $data = $this->call('POST', self::app($appId, '/tokens/verify'), ['token' => $token]) ?? [];
+        return [
+            'valid' => true,
+            'alg' => (string) ($data['alg'] ?? ''),
+            'claims' => SessionClaims::fromArray(is_array($data['claims'] ?? null) ? $data['claims'] : []),
+        ];
+    }
+
+    /**
+     * For an organization an AI agent opened over the MCP server: a new link a person opens to
+     * claim it. Organization API key (`fk_live_…`) only. `409 already_claimed`,
+     * `404 not_agent_account`.
+     */
+    public function createClaimLink(): string
+    {
+        $data = $this->call('POST', '/claim-link', []) ?? [];
+        return (string) ($data['claim_url'] ?? '');
     }
 
     /**

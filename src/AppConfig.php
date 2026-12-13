@@ -14,7 +14,12 @@ final class AppConfig
         public readonly string $id,
         public readonly string $name,
         public readonly string $region,
-        /** @var array{password: bool, email_code: bool, magic_link?: bool} */
+        /**
+         * Which sign-in methods are on. `username` (since 0.11): the password form also takes
+         * the username; missing from older servers (= off).
+         *
+         * @var array{password: bool, email_code: bool, magic_link?: bool, username?: bool}
+         */
         public readonly array $signIn,
         /**
          * `google`, and since 0.10 `microsoft`, `github`, `apple` (each `['enabled' => bool]`).
@@ -98,6 +103,12 @@ final class AppConfig
                 ]
                 : null
         );
+    }
+
+    /** Whether users may sign in with their username in place of the email (`sign_in.username`). */
+    public function usernameSignIn(): bool
+    {
+        return ($this->signIn['username'] ?? false) === true;
     }
 
     /** `off`, `optional` or `required` for a built-in or custom field; `off` when unknown. */

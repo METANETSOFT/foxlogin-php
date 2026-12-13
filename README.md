@@ -11,14 +11,18 @@ sessions) and server-side token verification + management API.
 composer require metanetsoft/foxlogin
 ```
 
-Pre-release 0.10.0-beta.1 (SDK contract 0.10), once the `v0.10.0-beta.1` tag is published:
+Pre-release 0.11.0-beta.1 (SDK contract 0.11), once the `v0.11.0-beta.1` tag is published:
 
 ```bash
-composer require metanetsoft/foxlogin:0.10.0-beta.1
+composer require metanetsoft/foxlogin:0.11.0-beta.1
 ```
 
 Requires PHP >= 8.1 with the `sodium` extension (bundled with PHP by default; verify with
 `php -m | grep sodium`).
+
+**AI agents** can start without an account or key: the MCP server at
+`https://api.foxlogin.app/mcp` has a `create_account` tool that opens an organization and an
+application. A person claims the organization later (`FoxLoginAdmin::createClaimLink()`).
 
 ## Client quick start (end users — publishable key)
 
@@ -88,6 +92,23 @@ every call after sign-in (refresh, sign-out, profile, 2FA, step-up, passkeys, SM
 every user. `$fox->regionForCountry('TR')` tells you the region of a country; the
 `regionHosts` option (e.g. `['EU' => 'http://localhost:8081', 'TR' => 'http://localhost:8082']`)
 overrides region hosts for tests or self-hosting.
+
+### Sign in with a username (SDK contract 0.11)
+
+When the application turns on `sign_in.username` (the `username` user field must be on), the
+password form takes the email or the username. Pass it as `identifier`; `email` keeps working.
+
+```php
+if ($fox->getAppConfig()->usernameSignIn()) {
+    // label the field "Email or username"
+}
+$result = $fox->signIn(['identifier' => 'ece', 'password' => 'secret']);
+$fox->locate(['username' => 'ece']); // ['region' => 'TR', 'host' => 'https://tr.auth.foxlogin.app']
+```
+
+An identifier without `@` is located as a username (only when `sign_in.username` is on), so the
+request goes to the region of that account. A wrong or unknown username answers like a wrong
+password: `401 invalid_credentials`.
 
 ### Check input before sending
 
@@ -378,6 +399,14 @@ application, use an organization API key (`fk_live_...`, page "API keys" in the 
 ```php
 $org = new FoxLoginAdmin(['apiKey' => getenv('FOXLOGIN_API_KEY')]);
 $app = $org->createApplication(['name' => 'My App', 'region' => 'EU']);
+// Since 0.11: 'tokenAlg' => 'ML-DSA-44' signs its tokens with ML-DSA-44 (EdDSA by default).
+
+// Let users sign in with their username (needs the `username` user field on,
+// else 400 username_field_off).
+$admin->updateApplication('app_...', ['sign_in' => ['username' => true]]);
+
+// An organization an AI agent opened over MCP: the link a person opens to claim it.
+$url = $org->createClaimLink(); // 409 already_claimed, 404 not_agent_account
 ```
 
 Keep both keys on your server. Never ship them to a browser or app.
@@ -401,8 +430,19 @@ hour (an unknown `kid` refetches it at most every 30 s). A failing JWKS endpoint
   Any value other than `EdDSA` or `ML-DSA-44` throws `invalid_option` (status 0).
 - **ML-DSA-44 is not available in PHP.** There is no maintained PHP implementation, so this SDK
   does not verify ML-DSA-44 tokens itself: it fails closed with `invalid_token` ("ML-DSA-44 is not
-  available in the PHP SDK …"). Keep applications verified with PHP on EdDSA, or verify ML-DSA
-  tokens with an SDK that supports them (JavaScript, Go, Rust, .NET, Java).
+  available in the PHP SDK …"). Keep applications verified with PHP on EdDSA, verify ML-DSA
+  tokens with an SDK that supports them (JavaScript, Go, Rust, .NET, Java), or, since 0.11, have
+  Fox Login check them from your server:
+
+  ```php
+  $r = $admin->verifyToken('app_123', $token); // ['valid' => true, 'alg' => 'ML-DSA-44', 'claims' => SessionClaims]
+  ```
+
+  `POST /v1/applications/{appId}/tokens/verify` needs the `users:read` scope and a network call
+  per token, so local `TokenVerifier::verifyToken()` stays the default. **Server only:** never
+  call it from a browser or an app; a request with `Origin` or `Sec-Fetch-Site` is refused with
+  `403 secret_key_in_browser`. Like local verification it does not check whether the session was
+  revoked; an invalid token throws `401 invalid_token`.
 
 ### Require a recent sign-in
 

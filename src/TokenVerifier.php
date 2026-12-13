@@ -94,7 +94,8 @@ final class TokenVerifier
         $signingInput = $parts[0] . '.' . $parts[1];
         if ($alg === self::ML_DSA_44) {
             throw self::invalid(
-                'ML-DSA-44 is not available in the PHP SDK (no maintained implementation), so this token cannot be verified.'
+                'ML-DSA-44 is not available in the PHP SDK (no maintained implementation), so this token cannot be verified here; '
+                . 'from your server, FoxLoginAdmin::verifyToken() has Fox Login check it.'
             );
         }
         if (strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES

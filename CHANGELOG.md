@@ -1,8 +1,32 @@
 # Changelog
 
-## 0.11.0-beta.1 — 2026-12-12
+## 0.11.0-beta.1 — 2026-12-13
 
 Pre-release for SDK contract 0.11. Versions come from git tags: the owner tags `v0.11.0-beta.1`.
+
+- `signIn(['identifier', 'password'])`: the email, or the username where the application's
+  `sign_in.username` is on (body `{identifier, password}`). `signIn(['email', 'password'])`
+  keeps working. An identifier without `@` is located as a username first when username
+  sign-in is on, so the request goes to the account's region.
+- New `locate(['username' | 'email' | 'phone'])` → `['region', 'host']`.
+- `AppConfig::$signIn` carries `username`; new `AppConfig::usernameSignIn()`.
+- `FoxLoginAdmin::verifyToken($appId, $token)` → `POST /v1/applications/{appId}/tokens/verify`
+  (`['valid' => true, 'alg', 'claims' => SessionClaims]`): Fox Login checks the token, for
+  ML-DSA-44 tokens PHP cannot verify locally. Server only (refused with
+  `403 secret_key_in_browser` from a browser); local `TokenVerifier::verifyToken()` stays the
+  default and still fails closed on ML-DSA-44, now naming this fallback in its message.
+- `createApplication([..., 'tokenAlg' => 'EdDSA' | 'ML-DSA-44'])` (also `token_alg`).
+- New `FoxLoginAdmin::updateApplication($appId, $input)` (`PATCH /v1/applications/{appId}`),
+  e.g. `['sign_in' => ['username' => true]]` (`400 username_field_off` without the username field).
+- New `FoxLoginAdmin::createClaimLink()` (`POST /v1/claim-link`, organization key): the claim URL
+  of an organization an AI agent opened over MCP (`409 already_claimed`, `404 not_agent_account`).
+- Built-in discovery operations `applications.update`, `applications.tokens.verify` and
+  `organization.claim_link`.
+- New error codes pass through as `FoxLoginError` codes: `required_after_users`,
+  `username_field_off`, `secret_key_in_browser`, `already_claimed`, `not_agent_account`,
+  `claim_not_found`, `agent_sign_ups_closed`.
+- README: AI agents can start with the MCP server at `https://api.foxlogin.app/mcp` (tool
+  `create_account`, no key).
 
 - Hosts and paths come from the discovery document (`GET /.well-known/foxlogin-configuration`):
   region hosts, the management API, the key sets (`jwks_uris`), the issuer and the method, path

@@ -304,36 +304,31 @@ final class FoxLogin
      */
     private function hostForEmail(string $email): string
     {
-        $k = strtolower(trim($email));
-        if (isset($this->emailHosts[$k])) {
-            return $this->emailHosts[$k];
-        }
-        try {
-            $r = $this->post('/v1/client/locate', ['email' => $email]) ?? [];
-        } catch (FoxLoginError $e) {
-            if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
-                throw $e;
-            }
-            return $this->entryHost(); // older servers: single region
-        }
-        $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
-        $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
-        if ($host === '') {
-            return $this->entryHost();
-        }
-        $this->emailHosts[$k] = $host;
-        return $host;
+        return $this->locateHost(['email' => $email], strtolower(trim($email)));
     }
 
     /** The region host of the user with this phone number (SMS sign-in); cached like emails. */
     private function hostForPhone(string $phone): string
     {
-        $k = 'phone:' . (Validate::normalizePhone($phone) ?? trim($phone));
-        if (isset($this->emailHosts[$k])) {
-            return $this->emailHosts[$k];
+        return $this->locateHost(['phone' => $phone], 'phone:' . (Validate::normalizePhone($phone) ?? trim($phone)));
+    }
+
+    /** The region host of the user with this username (username sign-in); cached like emails. */
+    private function hostForUsername(string $username): string
+    {
+        return $this->locateHost(['username' => $username], 'username:' . strtolower(trim($username)));
+    }
+
+    /**
+     * @param array{email?: string, phone?: string, username?: string} $body
+     */
+    private function locateHost(array $body, string $cacheKey): string
+    {
+        if (isset($this->emailHosts[$cacheKey])) {
+            return $this->emailHosts[$cacheKey];
         }
         try {
-            $r = $this->post('/v1/client/locate', ['phone' => $phone]) ?? [];
+            $r = $this->post('/v1/client/locate', $body) ?? [];
         } catch (FoxLoginError $e) {
             if (in_array($e->getErrorCode(), ['rate_limited', 'invalid_publishable_key'], true)) {
                 throw $e;
@@ -345,8 +340,29 @@ final class FoxLogin
         if ($host === '') {
             return $this->entryHost();
         }
-        $this->emailHosts[$k] = $host;
+        $this->emailHosts[$cacheKey] = $host;
         return $host;
+    }
+
+    /**
+     * The region an account lives in, by its email, phone number or (since 0.11) username: one
+     * of them. Fox Login answers without telling whether the account exists. `signIn()` does
+     * this for you.
+     *
+     * ```php
+     * $fox->locate(['username' => 'ece']); // ['region' => 'TR', 'host' => 'https://tr.auth.foxlogin.app']
+     * ```
+     *
+     * @param array{email: string}|array{phone: string}|array{username: string} $input
+     * @return array{region: string, host: string}
+     */
+    public function locate(array $input): array
+    {
+        $body = array_intersect_key($input, ['email' => true, 'phone' => true, 'username' => true]);
+        $r = $this->post('/v1/client/locate', $body) ?? [];
+        $region = is_string($r['region'] ?? null) ? strtoupper($r['region']) : '';
+        $host = $this->hostOverrides[$region] ?? (is_string($r['host'] ?? null) ? rtrim($r['host'], '/') : '');
+        return ['region' => $region, 'host' => $host];
     }
 
     /**
@@ -659,12 +675,36 @@ final class FoxLogin
     }
 
     /**
-     * @param array{email: string, password: string} $input
+     * Password sign-in. `identifier` (since 0.11) is the email, or the username where the
+     * application's `sign_in.username` is on; `email` keeps working. A wrong or unknown
+     * username answers like a wrong password (`401 invalid_credentials`).
+     *
+     * ```php
+     * $fox->signIn(['identifier' => 'ece', 'password' => '…']);
+     * $fox->signIn(['email' => 'ece@example.com', 'password' => '…']);
+     * ```
+     *
+     * @param array{email: string, password: string}|array{identifier: string, password: string} $input
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
     public function signIn(array $input): array
     {
-        return $this->completeSignIn('/v1/client/sign_in', $input, $this->hostForEmail($input['email']));
+        if (!isset($input['identifier'])) {
+            return $this->completeSignIn('/v1/client/sign_in', $input, $this->hostForEmail($input['email']));
+        }
+        $identifier = (string) $input['identifier'];
+        if (str_contains($identifier, '@')) {
+            $host = $this->hostForEmail($identifier);
+        } elseif ($this->appConfigOrNull()?->usernameSignIn() === true) {
+            $host = $this->hostForUsername($identifier);
+        } else {
+            $host = $this->entryHost();
+        }
+        return $this->completeSignIn(
+            '/v1/client/sign_in',
+            ['identifier' => $identifier, 'password' => $input['password']],
+            $host
+        );
     }
 
     /**
