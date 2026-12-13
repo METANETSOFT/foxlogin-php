@@ -23,6 +23,8 @@ final class Discovery
 {
     public const PATH = '/.well-known/foxlogin-configuration';
     public const DEFAULT_BASE_URL = 'https://api.foxlogin.app';
+    /** The environment variable that overrides the deployment's base URL (e.g. staging). */
+    public const BASE_URL_ENV = 'FOXLOGIN_BASE_URL';
     private const DEFAULT_MAX_AGE = 300;
     /** A failed read is not repeated for this long (not in the spec). */
     private const RETRY_AFTER_FAILURE = 60;
@@ -153,6 +155,25 @@ final class Discovery
             self::$shared[$http] = $byKey;
         }
         return $byKey[$key];
+    }
+
+    /**
+     * `FOXLOGIN_BASE_URL` from the environment (`getenv()`, else `$_ENV`), trimmed and without
+     * trailing slashes; null when unset or empty. It names the deployment's root, where the
+     * discovery document is served (`https://api-staging.foxlogin.app`). Explicit `baseUrl` /
+     * `discoveryUrl` options win over it; it wins over the built-in hosts.
+     */
+    public static function envBaseUrl(): ?string
+    {
+        $v = getenv(self::BASE_URL_ENV);
+        if (!is_string($v)) {
+            $v = $_ENV[self::BASE_URL_ENV] ?? null;
+        }
+        if (!is_string($v)) {
+            return null;
+        }
+        $v = rtrim(trim($v), '/');
+        return $v !== '' ? $v : null;
     }
 
     /** Forgets every shared copy. For tests. */

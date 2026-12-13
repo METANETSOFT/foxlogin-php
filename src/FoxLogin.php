@@ -92,7 +92,9 @@ final class FoxLogin
      * } $options `baseUrl` overrides the entry region host and `regionHosts` the host of each
      *   region, e.g. `['EU' => 'http://localhost:8081', 'TR' => 'http://localhost:8082']`
      *   (tests, self-hosting). The discovery document is read from `discoveryUrl`, else
-     *   `baseUrl`, else the publishable key's region host; `allowedHosts`
+     *   `baseUrl`, else the `FOXLOGIN_BASE_URL` environment variable (the deployment root, e.g.
+     *   `https://api-staging.foxlogin.app`; region hosts then come from the document), else the
+     *   publishable key's region host; `allowedHosts`
      *   (`['auth.example.com', 'http://localhost:8081']`) lets it name hosts outside
      *   foxlogin.app.
      */
@@ -109,9 +111,13 @@ final class FoxLogin
         $this->baseUrl = $this->explicitBase ?? Discovery::builtinRegionHost(self::regionFromPublishableKey($this->key));
         $this->storage = $options['storage'] ?? new MemoryStorage();
         $guzzle = $options['httpClient'] ?? new Client();
+        // FOXLOGIN_BASE_URL names the deployment root, where the document is read; region hosts
+        // then come from the document. Explicit options win.
+        $explicitDiscovery = isset($options['discoveryUrl']) && $options['discoveryUrl'] !== '' ? $options['discoveryUrl'] : null;
+        $env = $this->explicitBase === null && $explicitDiscovery === null ? Discovery::envBaseUrl() : null;
         $this->discovery = new Discovery(
-            $options['discoveryUrl'] ?? $this->baseUrl,
-            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            $explicitDiscovery ?? $env ?? $this->baseUrl,
+            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null, $env], $options['allowedHosts'] ?? []),
             $guzzle,
             $this->storage
         );

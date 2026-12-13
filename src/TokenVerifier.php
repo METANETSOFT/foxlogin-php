@@ -47,7 +47,8 @@ final class TokenVerifier
      *   allowedHosts?: array<int, string>
      * } $options The key sets and the issuer come from the discovery document (`jwks_uris`:
      *   one key set per region, so a region added later verifies without an update; `issuer`),
-     *   read from `discoveryUrl` (default `https://api.foxlogin.app`); an unknown key id reads
+     *   read from `discoveryUrl` (default: the `FOXLOGIN_BASE_URL` environment variable, else
+     *   `https://api.foxlogin.app`); an unknown key id reads
      *   it again first (at most every 30 seconds). `jwksUrl` (one key set) and `issuer`
      *   override them; with `jwksUrl` or `keys` no document is read and the issuer is
      *   `https://api.foxlogin.app` unless `issuer` says otherwise. `algorithm` pins the application's signing algorithm (`EdDSA` or `ML-DSA-44`,
@@ -206,9 +207,12 @@ final class TokenVerifier
 
         // The key set of every region the discovery document lists, and its issuer.
         $http = $options['httpClient'] ?? (self::$defaultHttp ??= new Client());
+        // Explicit option wins; then FOXLOGIN_BASE_URL; then the built-in host.
+        $explicit = isset($options['discoveryUrl']) && $options['discoveryUrl'] !== '' ? $options['discoveryUrl'] : null;
+        $env = $explicit === null ? Discovery::envBaseUrl() : null;
         $discovery = Discovery::shared(
-            $options['discoveryUrl'] ?? Discovery::DEFAULT_BASE_URL,
-            new HostPolicy([$options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            $explicit ?? $env ?? Discovery::DEFAULT_BASE_URL,
+            new HostPolicy([$explicit, $env], $options['allowedHosts'] ?? []),
             $http
         );
         $doc = $discovery->get();

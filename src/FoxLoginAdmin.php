@@ -29,7 +29,8 @@ final class FoxLoginAdmin
      *   `baseUrl` pins the Management API host (the discovery document's `management_api`
      *   otherwise) and is where the document is read from; `discoveryUrl` reads it from another
      *   address (default `https://api.foxlogin.app`); `allowedHosts` lets it name hosts outside
-     *   foxlogin.app.
+     *   foxlogin.app. Without `baseUrl` and `discoveryUrl`, the `FOXLOGIN_BASE_URL` environment
+     *   variable (e.g. `https://api-staging.foxlogin.app`) is used as `baseUrl`.
      * @throws FoxLoginError `invalid_api_key` when the key starts with neither `sk_` nor `fk_`.
      */
     public function __construct(array $options)
@@ -44,11 +45,14 @@ final class FoxLoginAdmin
         }
         $this->key = $apiKey;
         $this->base = isset($options['baseUrl']) && $options['baseUrl'] !== '' ? rtrim($options['baseUrl'], '/') : null;
+        // Explicit options win; then FOXLOGIN_BASE_URL; then the built-in host.
+        $env = $this->base === null && (!isset($options['discoveryUrl']) || $options['discoveryUrl'] === '') ? Discovery::envBaseUrl() : null;
+        $this->base ??= $env;
         $guzzle = $options['httpClient'] ?? new Client();
         $this->http = new JsonClient($guzzle);
         $this->discovery = Discovery::shared(
             $options['discoveryUrl'] ?? $this->base ?? Discovery::DEFAULT_BASE_URL,
-            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null], $options['allowedHosts'] ?? []),
+            new HostPolicy([$options['baseUrl'] ?? null, $options['discoveryUrl'] ?? null, $env], $options['allowedHosts'] ?? []),
             $guzzle
         );
     }
