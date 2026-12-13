@@ -58,7 +58,13 @@ final class SessionClaims
          *
          * @var list<string>
          */
-        public readonly array $req = []
+        public readonly array $req = [],
+        /**
+         * The application this token was issued for (fox-operations#3960), `aud` in the raw
+         * token. Null on tokens signed before this claim existed; `audienceOrApp()` then falls
+         * back to `$app`.
+         */
+        public readonly ?string $aud = null
     ) {
     }
 
@@ -90,7 +96,8 @@ final class SessionClaims
             is_string($data['preferred_username'] ?? null) ? $data['preferred_username'] : null,
             is_array($data['req'] ?? null)
                 ? array_values(array_map('strval', array_filter($data['req'], 'is_string')))
-                : []
+                : [],
+            is_string($data['aud'] ?? null) ? $data['aud'] : null
         );
     }
 
@@ -98,5 +105,12 @@ final class SessionClaims
     public function hasRequirements(): bool
     {
         return $this->req !== [];
+    }
+
+    /** The audience to compare against `applicationId`: `aud`, or `app` for a token signed
+     * before `aud` existed. */
+    public function audienceOrApp(): ?string
+    {
+        return $this->aud ?? ($this->app !== '' ? $this->app : null);
     }
 }

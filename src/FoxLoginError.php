@@ -32,6 +32,8 @@ class FoxLoginError extends \RuntimeException
     public const GUEST_DISABLED = 'guest_disabled';
     /** 400: no email, phone or username was given. */
     public const MISSING_IDENTIFIER = 'missing_identifier';
+    /** 401: `VerifyOptions.applicationId` (or `multiApp`) was not given to `TokenVerifier::verifyToken()`. */
+    public const MISSING_APPLICATION_ID = 'missing_application_id';
     /** 402: the organization's plan does not include this. */
     public const PLAN_LIMIT = 'plan_limit';
     /** 422: a custom field can be deleted only after it has been off for 30 days. */

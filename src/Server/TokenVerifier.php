@@ -61,7 +61,11 @@ class TokenVerifier
      *   `https://api.foxlogin.app` unless `issuer` says otherwise. `algorithm` pins the application's signing algorithm (`EdDSA` or `ML-DSA-44`,
      *   as in `Application::$tokenAlg`): a token signed with the other one is refused. `keys`
      *   replaces the remote key set (a JWKS array, a list of JWKs, or Ed25519 `Key` objects by
-     *   key id).
+     *   key id). `applicationId` is required by default (fox-operations#3960): every
+     *   application in a region signs with the same region key, so a valid signature alone
+     *   never says which application issued a token. Pass `multiApp` as `true` instead for a
+     *   backend that deliberately serves more than one of your own applications and compares
+     *   the audience itself.
      */
     public static function verifyToken(string $token, array $options = []): SessionClaims
     {
@@ -115,8 +119,16 @@ class TokenVerifier
         self::checkRegisteredClaims($payload, $issuer);
         $claims = SessionClaims::fromArray($payload);
 
-        if (isset($options['applicationId']) && $claims->app !== $options['applicationId']) {
-            throw new FoxLoginError(401, 'wrong_application', 'The token belongs to another application.');
+        if (isset($options['applicationId'])) {
+            if ($claims->audienceOrApp() !== $options['applicationId']) {
+                throw new FoxLoginError(401, 'wrong_application', 'The token belongs to another application.');
+            }
+        } elseif (($options['multiApp'] ?? false) !== true) {
+            throw new FoxLoginError(
+                401,
+                FoxLoginError::MISSING_APPLICATION_ID,
+                'Pass the applicationId option (or multiApp: true if this backend deliberately serves more than one of your applications).'
+            );
         }
         if ($claims->hasRequirements()) {
             // A restricted token of a sign-in that still owes something: never a signed-in user.

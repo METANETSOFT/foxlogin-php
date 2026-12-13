@@ -336,15 +336,15 @@ final class DiscoveryTest extends TestCase
         $f->doc['issuer'] = 'https://id.foxlogin.app';
         $f->etag = 'v2';
         $later(31);
-        self::assertSame('usr_us_1', TokenVerifier::verifyToken($token, ['httpClient' => $f->client])->sub);
+        self::assertSame('usr_us_1', TokenVerifier::verifyToken($token, ['httpClient' => $f->client, 'multiApp' => true])->sub);
         self::assertContains('us-east.auth.foxlogin.app/.well-known/jwks.json', $f->api());
         // The issuer is the document's: the default one is now refused, an explicit option wins.
         $other = $sign('https://api.foxlogin.app');
-        self::assertSame('invalid_token', self::code(fn () => TokenVerifier::verifyToken($other, ['httpClient' => $f->client])));
-        self::assertSame('usr_us_1', TokenVerifier::verifyToken($other, ['httpClient' => $f->client, 'issuer' => 'https://api.foxlogin.app'])->sub);
+        self::assertSame('invalid_token', self::code(fn () => TokenVerifier::verifyToken($other, ['httpClient' => $f->client, 'multiApp' => true])));
+        self::assertSame('usr_us_1', TokenVerifier::verifyToken($other, ['httpClient' => $f->client, 'issuer' => 'https://api.foxlogin.app', 'multiApp' => true])->sub);
         // An unknown kid within 30 s of the last read does not read the document again.
         $reads = count($f->docs());
-        self::assertSame('invalid_token', self::code(fn () => TokenVerifier::verifyToken($sign('https://id.foxlogin.app', 'nobody'), ['httpClient' => $f->client])));
+        self::assertSame('invalid_token', self::code(fn () => TokenVerifier::verifyToken($sign('https://id.foxlogin.app', 'nobody'), ['httpClient' => $f->client, 'multiApp' => true])));
         self::assertCount($reads, $f->docs());
     }
 }

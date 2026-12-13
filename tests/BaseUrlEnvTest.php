@@ -160,7 +160,7 @@ final class BaseUrlEnvTest extends TestCase
             'EdDSA',
             'env-v1'
         );
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($token, ['httpClient' => $f->client])->sub);
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($token, ['httpClient' => $f->client, 'multiApp' => true])->sub);
         self::assertSame(['api-env.foxlogin.app'], $f->docHosts());
     }
 }

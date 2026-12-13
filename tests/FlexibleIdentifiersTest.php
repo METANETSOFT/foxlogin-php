@@ -518,12 +518,12 @@ final class FlexibleIdentifiersTest extends TestCase
         $claims = ['iss' => TokenVerifier::ISSUER, 'sub' => 'usr_eu_1', 'rgn' => 'EU', 'app' => 'app_1', 'sid' => 'ses_1', 'labels' => [], 'iat' => $now, 'exp' => $now + 600];
         $sign = static fn (array $c): string => JWT::encode($c, base64_encode(sodium_crypto_sign_secretkey($pair)), 'EdDSA', 'k1');
 
-        $full = TokenVerifier::verifyToken($sign($claims + ['phone_number' => '+905321234567', 'preferred_username' => 'ece']), ['keys' => $jwks]);
+        $full = TokenVerifier::verifyToken($sign($claims + ['phone_number' => '+905321234567', 'preferred_username' => 'ece']), ['keys' => $jwks, 'multiApp' => true]);
         self::assertSame('ece', $full->preferredUsername);
         self::assertNull($full->email);
 
         try {
-            TokenVerifier::verifyToken($sign($claims + ['req' => ['data_required']]), ['keys' => $jwks]);
+            TokenVerifier::verifyToken($sign($claims + ['req' => ['data_required']]), ['keys' => $jwks, 'multiApp' => true]);
             self::fail('Expected requirements_pending.');
         } catch (FoxLoginError $e) {
             self::assertSame(FoxLoginError::REQUIREMENTS_PENDING, $e->getErrorCode());
@@ -532,7 +532,7 @@ final class FlexibleIdentifiersTest extends TestCase
         }
 
         // An empty req is a full token.
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($sign($claims + ['req' => []]), ['keys' => $jwks])->sub);
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($sign($claims + ['req' => []]), ['keys' => $jwks, 'multiApp' => true])->sub);
     }
 
     public function testRemoteVerificationAlsoRefusesReq(): void

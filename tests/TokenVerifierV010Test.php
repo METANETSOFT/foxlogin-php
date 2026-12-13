@@ -124,7 +124,7 @@ final class TokenVerifierV010Test extends TestCase
         self::assertTrue($claims->emailVerified);
 
         // Tokens without the 0.10 claims still verify.
-        $plain = TokenVerifier::verifyToken($this->sign(self::claims()), ['keys' => $jwks]);
+        $plain = TokenVerifier::verifyToken($this->sign(self::claims()), ['keys' => $jwks, 'multiApp' => true]);
         self::assertSame([], $plain->amr);
         self::assertNull($plain->authTime);
         self::assertFalse($plain->mfa);
@@ -132,7 +132,7 @@ final class TokenVerifierV010Test extends TestCase
 
         // Signed with eu-v1 but naming eu-v2: refused.
         $swapped = $this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'eu-v2'], 'eu-v1');
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($swapped, ['keys' => $jwks]), 'invalid_token', 'Signature');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($swapped, ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'Signature');
     }
 
     public function testMlDsa44TokensFailClosedWithAClearMessage(): void
@@ -145,7 +145,7 @@ final class TokenVerifierV010Test extends TestCase
         self::assertSame(hex2bin((string) $fixture['raw_public_key']), $keys[$fixture['jwk']['kid']]['key']);
 
         self::expectInvalid(
-            fn () => TokenVerifier::verifyToken((string) $fixture['jws'], ['keys' => $jwks]),
+            fn () => TokenVerifier::verifyToken((string) $fixture['jws'], ['keys' => $jwks, 'multiApp' => true]),
             'invalid_token',
             'ML-DSA-44 is not available'
         );
@@ -159,9 +159,9 @@ final class TokenVerifierV010Test extends TestCase
 
         // An EdDSA token naming the ML-DSA key, and an ML-DSA token naming the Ed25519 key.
         $edOnMl = $this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => $mlKid]);
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($edOnMl, ['keys' => $jwks]), 'invalid_token', 'not the algorithm of its key');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($edOnMl, ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'not the algorithm of its key');
         $mlOnEd = $this->sign(self::claims(), ['alg' => 'ML-DSA-44', 'kid' => 'eu-v1']);
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($mlOnEd, ['keys' => $jwks]), 'invalid_token', 'not the algorithm of its key');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($mlOnEd, ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'not the algorithm of its key');
 
         // A JWK whose alg does not fit its kind is left out.
         $odd = TokenVerifier::parseJwks(['keys' => [
@@ -178,27 +178,27 @@ final class TokenVerifierV010Test extends TestCase
     {
         $jwks = ['keys' => [$this->okp('eu-v1'), self::fixture()['jwk']]];
 
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA']), ['keys' => $jwks]), 'invalid_token', 'no key id');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA']), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'no key id');
         self::expectInvalid(
-            fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'eu-v1', 'crit' => ['exp']]), ['keys' => $jwks]),
+            fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'eu-v1', 'crit' => ['exp']]), ['keys' => $jwks, 'multiApp' => true]),
             'invalid_token',
             'extension'
         );
         self::expectInvalid(
-            fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'eu-v1', 'b64' => false]), ['keys' => $jwks])
+            fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'eu-v1', 'b64' => false]), ['keys' => $jwks, 'multiApp' => true])
         );
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'RS256', 'kid' => 'eu-v1']), ['keys' => $jwks]));
-        self::expectInvalid(fn () => TokenVerifier::verifyToken('a.b', ['keys' => $jwks]), 'invalid_token', 'Malformed');
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'nope']), ['keys' => $jwks]), 'invalid_token', 'Unknown key id');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'RS256', 'kid' => 'eu-v1']), ['keys' => $jwks, 'multiApp' => true]));
+        self::expectInvalid(fn () => TokenVerifier::verifyToken('a.b', ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'Malformed');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(), ['alg' => 'EdDSA', 'kid' => 'nope']), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'Unknown key id');
 
         $good = $this->sign(self::claims());
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'EdDSA'])->sub);
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'EdDSA', 'multiApp' => true])->sub);
         self::expectInvalid(
-            fn () => TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'ML-DSA-44']),
+            fn () => TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'ML-DSA-44', 'multiApp' => true]),
             'invalid_token',
             "The application's tokens are signed with ML-DSA-44; this token uses EdDSA."
         );
-        $bad = self::expectInvalid(fn () => TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'RS256']), 'invalid_option');
+        $bad = self::expectInvalid(fn () => TokenVerifier::verifyToken($good, ['keys' => $jwks, 'algorithm' => 'RS256', 'multiApp' => true]), 'invalid_option');
         self::assertSame(0, $bad->getStatus());
         self::assertSame('algorithm', $bad->getDetails()['field']);
     }
@@ -208,20 +208,20 @@ final class TokenVerifierV010Test extends TestCase
         $jwks = ['keys' => [$this->okp('eu-v1')]];
         $now = time();
         // Expired 30 s ago: inside the 60 s leeway. 90 s ago: refused.
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims(['exp' => $now - 30])), ['keys' => $jwks])->sub);
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['exp' => $now - 90])), ['keys' => $jwks]), 'invalid_token', 'expired');
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['nbf' => $now + 600])), ['keys' => $jwks]), 'invalid_token', 'not valid yet');
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims(['nbf' => $now + 30])), ['keys' => $jwks])->sub);
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['sub' => ''])), ['keys' => $jwks]), 'invalid_token', 'subject');
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims(['exp' => $now - 30])), ['keys' => $jwks, 'multiApp' => true])->sub);
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['exp' => $now - 90])), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'expired');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['nbf' => $now + 600])), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'not valid yet');
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims(['nbf' => $now + 30])), ['keys' => $jwks, 'multiApp' => true])->sub);
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign(self::claims(['sub' => ''])), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'subject');
         $noExp = self::claims();
         unset($noExp['exp']);
-        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign($noExp), ['keys' => $jwks]), 'invalid_token', 'expiry');
+        self::expectInvalid(fn () => TokenVerifier::verifyToken($this->sign($noExp), ['keys' => $jwks, 'multiApp' => true]), 'invalid_token', 'expiry');
     }
 
     public function testFirebaseKeyObjectsStillWork(): void
     {
         $keys = ['eu-v1' => new Key(base64_encode($this->keys['eu-v1']['pk']), 'EdDSA')];
-        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims()), ['keys' => $keys])->sub);
+        self::assertSame('usr_eu_1', TokenVerifier::verifyToken($this->sign(self::claims()), ['keys' => $keys, 'multiApp' => true])->sub);
     }
 
     public function testJwksCacheRefetchCooldownAndFetchFailures(): void
@@ -231,7 +231,7 @@ final class TokenVerifierV010Test extends TestCase
         $stack = HandlerStack::create($handler);
         $stack->push(Middleware::history($history));
         $client = new Client(['handler' => $stack]);
-        $options = ['jwksUrl' => self::JWKS_URL, 'httpClient' => $client];
+        $options = ['jwksUrl' => self::JWKS_URL, 'httpClient' => $client, 'multiApp' => true];
 
         $handler->append(new Response(200, [], json_encode(['keys' => [$this->okp('eu-v1')]], JSON_THROW_ON_ERROR)));
         $handler->append(new Response(200, [], json_encode(['keys' => [$this->okp('eu-v1'), $this->okp('eu-v2')]], JSON_THROW_ON_ERROR)));

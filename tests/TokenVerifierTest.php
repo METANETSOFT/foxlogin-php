@@ -64,7 +64,7 @@ final class TokenVerifierTest extends TestCase
             'exp' => $now + 600,
         ]);
 
-        $claims = TokenVerifier::verifyToken($token, ['keys' => $this->jwks()]);
+        $claims = TokenVerifier::verifyToken($token, ['keys' => $this->jwks(), 'multiApp' => true]);
         self::assertSame('usr_eu_1', $claims->sub);
         self::assertSame('EU', $claims->rgn);
     }
@@ -106,7 +106,7 @@ final class TokenVerifierTest extends TestCase
         ]);
 
         try {
-            TokenVerifier::verifyToken($token, ['keys' => $this->jwks()]);
+            TokenVerifier::verifyToken($token, ['keys' => $this->jwks(), 'multiApp' => true]);
             self::fail('Expected a FoxLoginError.');
         } catch (FoxLoginError $e) {
             self::assertSame('invalid_token', $e->getErrorCode());
