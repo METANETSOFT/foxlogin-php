@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Two entry points, frontend and server. `FoxLogin\Frontend\FoxLoginFrontend` is the core
+  client (configuration, sign-up incl. steps, password and email-code sign-in, password reset,
+  `verifyMfa()`, tokens, profile, own sessions, sign-out, locate / availability / IP check,
+  discovery requests). Features are classes of static functions that take the client first,
+  loaded by Composer only when used: `FoxLogin\Frontend\Social`, `MagicLink`, `Passkeys`,
+  `Mfa`, `Sms`, `Hosted`, `Invitations`. `Social::handleRedirect()` handles social returns
+  only; the new `MagicLink::handleMagicLinkRedirect()` handles magic links.
+- `FoxLogin\Server\FoxLoginServer` (Management API) and `FoxLogin\Server\TokenVerifier` are
+  the server entry point. `FoxLogin\FoxLoginAdmin` and `FoxLogin\TokenVerifier` keep working
+  as subclasses of them.
+- `FoxLogin\FoxLogin` keeps its whole API (now `FoxLoginFrontend` plus every feature as a
+  method; `handleRedirect()` still handles social and magic-link returns).
 - `FOXLOGIN_BASE_URL` environment variable: the deployment root (e.g.
   `https://api-staging.foxlogin.app`) where the discovery document is read, for `FoxLogin`,
   `FoxLoginAdmin` and `TokenVerifier::verifyToken`. Explicit `baseUrl` / `discoveryUrl`

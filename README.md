@@ -24,6 +24,59 @@ Requires PHP >= 8.1 with the `sodium` extension (bundled with PHP by default; ve
 `https://api.foxlogin.app/mcp` has a `create_account` tool that opens an organization and an
 application. A person claims the organization later (`FoxLoginAdmin::createClaimLink()`).
 
+## Two entry points: frontend and server
+
+The namespace says which side code is for:
+
+| Namespace | Runs where | Key | What it has |
+|---|---|---|---|
+| `FoxLogin\Frontend` | code that acts for a signed-in end user (browser session, app backend-for-frontend, CLI) | publishable `pk_live_…` | `FoxLoginFrontend`: configuration, sign-up (one call or in steps), password and email-code sign-in, password reset, `verifyMfa()` with a code, tokens and refresh, profile, own sessions, sign-out, `locate()` / `checkAvailability()` / `checkIp()`, `getDiscovery()` / `request()` |
+| `FoxLogin\Frontend\<Feature>` | same | publishable | one feature each, see below |
+| `FoxLogin\Server` | your backend only | secret `sk_live_…` or organization `fk_live_…` | `FoxLoginServer` (Management API), `TokenVerifier::verifyToken()` |
+
+Each feature is a class of static functions that take the client as their first argument.
+Composer's autoloader loads a class only when it is used, so features the application never
+calls are never loaded (an application without passkeys never reads `Passkeys.php`):
+
+| Class | Functions |
+|---|---|
+| `FoxLogin\Frontend\Social` | `googleSignInUrl`, `oauthSignInUrl` (Google, Microsoft, GitHub, Apple), `handleRedirect` (social returns only), `exchangeGoogleCode`, `completeGoogleSignUp` |
+| `FoxLogin\Frontend\MagicLink` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink` |
+| `FoxLogin\Frontend\Passkeys` | `startPasskeyRegistration`, `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa` |
+| `FoxLogin\Frontend\Mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `sendMfaSmsCode`, `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`, `stepUp` |
+| `FoxLogin\Frontend\Sms` | `sendSmsCode`, `signInWithSms` |
+| `FoxLogin\Frontend\Hosted` | `createPkce`, `hostedSignInUrl`, `exchangeHostedCode`, `handleHostedRedirect`, `hostedSignOutUrl` |
+| `FoxLogin\Frontend\Invitations` | `lookupInvitation`, `acceptInvitation` |
+
+```php
+// Frontend (publishable key)
+use FoxLogin\Frontend\FoxLoginFrontend;
+use FoxLogin\Frontend\Social;
+
+$fox = new FoxLoginFrontend(['publishableKey' => 'pk_live_eu_...']);
+$fox->signIn(['identifier' => $identifier, 'password' => $password]);
+header('Location: ' . Social::oauthSignInUrl($fox, ['provider' => 'github', 'redirectUri' => 'https://your.app/auth/callback', 'state' => $state]));
+// on /auth/callback:
+$r = Social::handleRedirect($fox, $_GET, $_SESSION['fox_state'] ?? null);
+```
+
+```php
+// Server (secret key, your backend only)
+use FoxLogin\Server\FoxLoginServer;
+use FoxLogin\Server\TokenVerifier;
+
+$claims = TokenVerifier::verifyToken($bearerToken, ['applicationId' => 'app_...']);
+$server = new FoxLoginServer(['secretKey' => getenv('FOXLOGIN_SECRET_KEY')]);
+$user = $server->getUser('app_...', $claims->sub);
+```
+
+`FoxLogin\FoxLogin` stays: it is `FoxLoginFrontend` with every feature as a method
+(`$fox->listPasskeys()` instead of `Passkeys::listPasskeys($fox)`), and its `handleRedirect()`
+handles social and magic-link returns. The examples below use it; each method has the
+same-named function in the class above. `FoxLogin\FoxLoginAdmin` and `FoxLogin\TokenVerifier`
+keep working as subclasses of `FoxLogin\Server\FoxLoginServer` and
+`FoxLogin\Server\TokenVerifier`.
+
 ## Client quick start (end users — publishable key)
 
 ```php
