@@ -19,21 +19,25 @@ use FoxLogin\Validate;
  * or, while a sign-in waits for requirements (`verification_required`, `data_required`), its
  * restricted token.
  *
- * A change runs in steps; `startIdentifierChange()` returns them (`steps`, each with `done`):
+ * A change runs in steps; `startIdentifierChange()` returns them (`steps`, each with `done`).
+ * Adding or changing an email or phone: `factor` then `new_code`. Deleting any identifier, or
+ * adding or changing a username: `factor` only. No code goes to the old value: the strong
+ * factor proves the account.
  *
- * - `old_code`: a code sent at once to the value being changed (`submitOldCode()`);
  * - `factor`: an authenticator code, a recovery code or a passkey (`submitFactor()`; SMS and
  *   email codes never count). Without one enrolled the change is refused with
- *   `403 strong_factor_required` (`getDetails()['factors']`), except when adding the first
- *   email or phone to an account that has none;
- * - `new_code`: a code sent to the new value once the others are done
+ *   `403 strong_factor_required` (`getDetails()['factors']`);
+ * - `new_code`: a code sent to the new value once the factor is done
  *   (`confirmIdentifierChange()` applies the change).
+ *
+ * The first email or phone of an account with no verified channel, or a kind the application
+ * requires and the account lacks, needs only `new_code` (a username: nothing). Changes started
+ * before 2026-12-15 may still carry a legacy `old_code` step (the deprecated `submitOldCode()`).
  *
  * ```php
  * use FoxLogin\Frontend\Identifiers;
  *
  * $change = Identifiers::startIdentifierChange($fox, ['action' => 'change', 'kind' => 'email', 'identifierId' => $id, 'value' => 'new@example.com']);
- * Identifiers::submitOldCode($fox, $change['id'], $codeFromOldMailbox);
  * Identifiers::submitFactor($fox, $change['id'], ['totp' => '123456']);
  * Identifiers::confirmIdentifierChange($fox, $change['id'], ['code' => $codeFromNewMailbox]);
  * ```
@@ -93,7 +97,11 @@ final class Identifiers
     }
 
     /**
-     * The code sent to the value being changed (the `old_code` step).
+     * The code sent to the value being changed (the legacy `old_code` step).
+     *
+     * @deprecated The server no longer creates an `old_code` step; only identifier changes
+     *             started before 2026-12-15 carry one. New changes run `factor` then
+     *             `new_code` (email, phone) or `factor` only (delete, username).
      *
      * @return array{id: string, action: string, kind: string, steps: list<array{step: string, done: bool}>, factors: list<string>, expiresAt: ?string}
      */

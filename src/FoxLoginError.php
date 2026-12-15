@@ -18,8 +18,18 @@ class FoxLoginError extends \RuntimeException
     public const REQUIREMENTS_PENDING = 'requirements_pending';
     /** 409: the value belongs to another account. */
     public const IDENTIFIER_TAKEN = 'identifier_taken';
-    /** 409: identifiers are changed through the identifier flows, not a profile/user update. */
+    /**
+     * 409 (Management API, `updateUser`): identifiers are changed with the user identifier calls
+     * (`addUserIdentifier()`, ...; no codes, no 2FA), not a user update.
+     */
     public const IDENTIFIER_CHANGE_REQUIRED = 'identifier_change_required';
+    /**
+     * 409 (end user, `updateProfile`): email, phone and username change through the identifier
+     * change flow with a strong second factor. `details`: `field` (`email`, `phone`,
+     * `username`), `factors` (the strong factors the account has, e.g. `totp`, `passkey`,
+     * `recovery_code`; empty: set one up first) and `steps` (`['factor', 'new_code']`).
+     */
+    public const IDENTIFIER_CHANGE_2FA_REQUIRED = 'identifier_change_2fa_required';
     /** 409: the user's last identifier cannot be removed. */
     public const LAST_IDENTIFIER = 'last_identifier';
     /** 409: the last identifier of a kind the application requires cannot be removed. */

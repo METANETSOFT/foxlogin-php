@@ -225,14 +225,16 @@ with `completeRequirements()` as above.
 
 ### Users manage their identifiers
 
-Adding, changing or removing an email, phone or username is a small flow: a code to the old
-value, a strong factor (authenticator, passkey or recovery code) and a code to the new value.
-Each call returns the change with its `steps`.
+Adding or changing an email or phone is a small flow: a strong factor (authenticator, passkey
+or recovery code; SMS and email codes never count), then a code to the new value. Removing any
+identifier, or adding or changing a username, needs only the factor. No code goes to the old
+value. The first email or phone of an account with no verified channel, or a kind the
+application requires and the account lacks, needs only the code to the new value. Each call
+returns the change with its `steps` (e.g. `factor`, `new_code`).
 
 ```php
 $list = $fox->listIdentifiers();   // ['identifiers' => [Identifier...], 'factors' => [...], 'frozen' => bool]
 $c = $fox->startIdentifierChange(['action' => 'change', 'kind' => 'phone', 'identifierId' => 'idn_...', 'value' => '+905329999999']);
-$fox->submitOldCode($c['id'], '111111');
 $fox->submitFactor($c['id'], ['totp' => '123456']);       // or recoveryCode, or passkeyToken + credential
 $opts = $fox->passkeyOptionsForChange($c['id']);           // for a passkey factor
 $fox->resendIdentifierChangeCode($c['id']);
@@ -247,7 +249,8 @@ $fox->restoreIdentifierDispute($disputeId, ['totp' => '123456']);
 
 Without an authenticator the server answers `403 strong_factor_required`
 (`getDetails()['factors']`); a frozen account answers `identifiers_frozen`. The same functions
-are in `FoxLogin\Frontend\Identifiers` for `FoxLoginFrontend`.
+are in `FoxLogin\Frontend\Identifiers` for `FoxLoginFrontend`. `submitOldCode()` is
+deprecated: only changes started before 2026-12-15 carry a legacy `old_code` step.
 
 ### Check input before sending
 
@@ -362,11 +365,15 @@ is off answers `method_disabled` (403). `User::$profile` holds the field values.
 
 ```php
 $me = $fox->getProfile();
-$fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]); // only "user can edit" fields
+$fox->updateProfile(['name' => 'Ece', 'profile' => ['company' => 'Anka']]); // only "user can edit" fields
 ```
 
 Both need a signed-in user (`signed_out`, 401, otherwise) and update the stored user. Errors:
-`field_not_editable`, `missing_field`, `invalid_field` (400) and `field_taken` (409).
+`field_not_editable`, `missing_field`, `invalid_field` (400) and `field_taken` (409). Email,
+phone and username are refused with `409 identifier_change_2fa_required`
+(`FoxLoginError::IDENTIFIER_CHANGE_2FA_REQUIRED`); `getDetails()`: `field`, `factors` (the
+strong factors the account has; empty: set one up first) and `steps` (`['factor', 'new_code']`).
+Change them with the identifier calls.
 
 ### Sign-up in steps
 
@@ -628,7 +635,8 @@ $admin->updateProvider('app_...', 'github', [
 // Any identifier, at least one; the email may be absent.
 $admin->createUser('app_...', ['phone' => '+905321234567', 'phoneVerified' => true, 'username' => 'ece', 'country' => 'TR']);
 $admin->updateUser('app_...', 'usr_tr_1', ['name' => 'Ece', 'profile' => ['company' => 'Anka']]);
-// Emails, phones and usernames are not changed with updateUser (409 identifier_change_required):
+// Emails, phones and usernames are not changed with updateUser (409 identifier_change_required);
+// the application owner changes them directly (no codes, no second factor):
 $admin->listUserIdentifiers('app_...', 'usr_tr_1');
 $r = $admin->addUserIdentifier('app_...', 'usr_tr_1', ['kind' => 'email', 'value' => 'ece@anka.com.tr']);
 $admin->updateUserIdentifier('app_...', 'usr_tr_1', 'idn_...', ['primary' => true]);
@@ -777,7 +785,7 @@ and `getDetails()` (e.g. `['user_id' => '...']` on `email_exists`).
 
 Compare codes with `$e->is(FoxLoginError::LINK_STALE)`. Constants for the identifier codes:
 `STRONG_FACTOR_REQUIRED`, `LINK_STALE`, `REQUIREMENTS_PENDING`, `IDENTIFIER_TAKEN`,
-`IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`, `IDENTIFIERS_FROZEN`,
+`IDENTIFIER_CHANGE_REQUIRED`, `IDENTIFIER_CHANGE_2FA_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`, `IDENTIFIERS_FROZEN`,
 `LABELS_NOT_ALLOWED`, `GUEST_DISABLED`, `MISSING_IDENTIFIER`, `PLAN_LIMIT`,
 `CUSTOM_FIELD_NOT_DELETABLE`, `INVALID_EMAIL`, `INVALID_PHONE`, `INVALID_USERNAME`.
 

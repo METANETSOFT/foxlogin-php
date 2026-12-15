@@ -183,6 +183,7 @@ final class FlexibleIdentifiersTest extends TestCase
             'STRONG_FACTOR_REQUIRED' => 'strong_factor_required', 'LINK_STALE' => 'link_stale',
             'REQUIREMENTS_PENDING' => 'requirements_pending', 'IDENTIFIER_TAKEN' => 'identifier_taken',
             'IDENTIFIER_CHANGE_REQUIRED' => 'identifier_change_required', 'LAST_IDENTIFIER' => 'last_identifier',
+            'IDENTIFIER_CHANGE_2FA_REQUIRED' => 'identifier_change_2fa_required',
             'REQUIRED_IDENTIFIER' => 'required_identifier', 'IDENTIFIERS_FROZEN' => 'identifiers_frozen',
             'LABELS_NOT_ALLOWED' => 'labels_not_allowed', 'GUEST_DISABLED' => 'guest_disabled',
             'MISSING_IDENTIFIER' => 'missing_identifier', 'INVALID_EMAIL' => 'invalid_email',
@@ -403,7 +404,7 @@ final class FlexibleIdentifiersTest extends TestCase
 
     public function testIdentifierChangeFlow(): void
     {
-        $change = ['change' => ['id' => 'chg_1', 'action' => 'change', 'kind' => 'phone', 'steps' => [['step' => 'old_code', 'done' => false], ['step' => 'factor', 'done' => false], ['step' => 'new_code', 'done' => false]], 'factors' => ['totp', 'passkey'], 'expires_at' => '2026-12-13T11:00:00Z']];
+        $change = ['change' => ['id' => 'chg_1', 'action' => 'change', 'kind' => 'phone', 'steps' => [['step' => 'factor', 'done' => false], ['step' => 'new_code', 'done' => false]], 'factors' => ['totp', 'passkey'], 'expires_at' => '2026-12-13T11:00:00Z']];
         $seen = [];
         $record = static function (array $answer, int $status = 200) use (&$seen): \Closure {
             return static function (RequestInterface $r) use ($answer, $status, &$seen): array {
@@ -415,6 +416,7 @@ final class FlexibleIdentifiersTest extends TestCase
             'POST /v1/client/sign_in' => [200, array_merge(['user' => self::phoneUser()], Fixtures::pair(1))],
             'GET /v1/client/identifiers' => $record(['identifiers' => self::phoneUser()['identifiers'], 'factors' => ['totp' => true, 'passkey' => false, 'recovery_codes' => true], 'frozen' => false]),
             'POST /v1/client/identifiers/changes' => $record($change, 201),
+            // Legacy: only changes started before 2026-12-15 carry an old_code step.
             'POST /v1/client/identifiers/changes/chg_1/old_code' => $record($change),
             'POST /v1/client/identifiers/changes/chg_1/passkey/options' => $record(['passkey_token' => 'pkt_1', 'options' => ['publicKey' => ['challenge' => 'x']]]),
             'POST /v1/client/identifiers/changes/chg_1/factor' => $record($change),
@@ -435,11 +437,11 @@ final class FlexibleIdentifiersTest extends TestCase
 
         $c = $fox->startIdentifierChange(['action' => 'change', 'kind' => 'phone', 'identifierId' => 'idn_1', 'value' => '+90 532 999 99 99']);
         self::assertSame('chg_1', $c['id']);
-        self::assertSame(['step' => 'old_code', 'done' => false], $c['steps'][0]);
+        self::assertSame([['step' => 'factor', 'done' => false], ['step' => 'new_code', 'done' => false]], $c['steps']);
         self::assertSame(['totp', 'passkey'], $c['factors']);
         self::assertSame('2026-12-13T11:00:00Z', $c['expiresAt']);
 
-        $fox->submitOldCode('chg_1', '111111');
+        $fox->submitOldCode('chg_1', '111111'); // deprecated, legacy changes only
         self::assertSame(['passkeyToken' => 'pkt_1', 'options' => ['publicKey' => ['challenge' => 'x']]], $fox->passkeyOptionsForChange('chg_1'));
         $fox->submitFactor('chg_1', ['recoveryCode' => 'abcd-efgh']);
         self::assertSame(['status' => 'code_sent'], $fox->resendIdentifierChangeCode('chg_1'));
@@ -489,6 +491,26 @@ final class FlexibleIdentifiersTest extends TestCase
         self::assertSame(FoxLoginError::INVALID_PHONE, self::code(fn () => Identifiers::startIdentifierChange($fox, ['action' => 'add', 'kind' => 'phone', 'value' => '0532'])));
         self::assertSame('invalid_field', self::code(fn () => Identifiers::submitFactor($fox, 'chg_1', ['totp' => '1', 'recoveryCode' => '2'])));
         self::assertSame('invalid_field', self::code(fn () => Identifiers::submitFactor($fox, 'chg_1', [])));
+    }
+
+    public function testProfileIdentifierChangeNeeds2fa(): void
+    {
+        $details = ['field' => 'phone', 'factors' => ['totp'], 'steps' => ['factor', 'new_code']];
+        $f = self::fake([
+            'POST /v1/client/sign_in' => [200, array_merge(['user' => self::phoneUser()], Fixtures::pair(1))],
+            'PATCH /v1/client/profile' => [409, ['error' => ['code' => 'identifier_change_2fa_required', 'message' => 'Change it with a second factor.', 'details' => $details]]],
+        ]);
+        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $f->client]);
+        $fox->signIn(['email' => 'a@b.com', 'password' => 'pw']);
+        try {
+            $fox->updateProfile(['profile' => ['phone' => '+905321234567']]);
+            self::fail('Expected identifier_change_2fa_required.');
+        } catch (FoxLoginError $e) {
+            self::assertTrue($e->is(FoxLoginError::IDENTIFIER_CHANGE_2FA_REQUIRED));
+            self::assertSame('identifier_change_2fa_required', $e->getErrorCode());
+            self::assertSame(409, $e->getStatus());
+            self::assertSame($details, $e->getDetails());
+        }
     }
 
     public function testIdentifierCallsWorkWithTheRequirementsToken(): void

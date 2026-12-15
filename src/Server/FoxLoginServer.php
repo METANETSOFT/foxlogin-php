@@ -296,7 +296,7 @@ class FoxLoginServer
      * at sign-up; `null` or `''` removes one). Send only what changes. Identifiers (email,
      * phone, username, their verified state) are not changed here: the server answers
      * `409 identifier_change_required`; use `addUserIdentifier()`, `updateUserIdentifier()`,
-     * `deleteUserIdentifier()`.
+     * `deleteUserIdentifier()`, which change them directly (no codes, no second factor).
      *
      * @param array{name?: ?string, profile?: array<string, mixed>} $input
      */
