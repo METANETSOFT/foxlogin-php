@@ -32,7 +32,8 @@ The namespace says which side code is for:
 |---|---|---|---|
 | `FoxLogin\Frontend` | code that acts for a signed-in end user (browser session, app backend-for-frontend, CLI) | publishable `pk_live_…` | `FoxLoginFrontend`: configuration, sign-up (one call or in steps), password and email-code sign-in, password reset, `verifyMfa()` with a code, tokens and refresh, profile, own sessions, sign-out, `locate()` / `checkAvailability()` / `checkIp()`, `getDiscovery()` / `request()` |
 | `FoxLogin\Frontend\<Feature>` | same | publishable | one feature each, see below |
-| `FoxLogin\Server` | your backend only | secret `sk_live_…` or organization `fk_live_…` | `FoxLoginServer` (Management API), `TokenVerifier::verifyToken()` |
+| `FoxLogin\Server` | your backend only | secret `sk_live_…` or organization `fk_live_…` | `FoxLoginServer` (Management API), `TokenVerifier::verifyToken()`, `RequestAuth` (request middleware core) |
+| `FoxLogin\Laravel`, `FoxLogin\Symfony` | your backend, only if you use that framework | as `FoxLogin\Server` | route middleware / security authenticator, see [Framework integrations](#framework-integrations-laravel-and-symfony) |
 
 Each feature is a class of static functions that take the client as their first argument.
 Composer's autoloader loads a class only when it is used, so features the application never
@@ -673,51 +674,85 @@ with `403 requirements_pending` (`getDetails()['requirements']`), so your API ne
 a user as signed in. Tokens now also carry `phoneNumber`, `phoneNumberVerified` and
 `preferredUsername`; `email` can be `null`.
 
-### Laravel middleware
+### Framework integrations: Laravel and Symfony
+
+`FoxLogin\Laravel` and `FoxLogin\Symfony` are optional parts of this package. The package does
+not require Laravel or Symfony (they are only in `suggest`), and Composer loads these classes
+only when your application uses them, so a plain PHP or other-framework app never loads them.
+Both read the token from `Authorization: Bearer …`, else the `foxlogin_token` cookie, and answer
+errors as `{"error": {"code", "message"}}`: `401 signed_out` without a token, `401
+invalid_token` / `wrong_application` for a bad one, `403 requirements_pending` for a sign-in that
+still owes requirements, `403 forbidden` for a missing label or role.
+
+For any other framework, `FoxLogin\Server\RequestAuth` does the same from header values:
+`token($authorization, $cookieHeader)`, `authenticate($token, $options)`, `hasLabel()`,
+`requireLabel()`, `requireFreshAuth()` and `errorBody()`.
+
+#### Laravel (10, 11, 12)
+
+The service provider is auto-discovered. Set `FOXLOGIN_APPLICATION_ID` in `.env` (or publish
+the config with `php artisan vendor:publish --tag=foxlogin-config`), then use the route
+middleware:
 
 ```php
-<?php
-// app/Http/Middleware/VerifyFoxLoginToken.php
-
-namespace App\Http\Middleware;
-
-use Closure;
-use FoxLogin\FoxLoginError;
-use FoxLogin\TokenVerifier;
 use Illuminate\Http\Request;
 
-class VerifyFoxLoginToken
-{
-    public function handle(Request $request, Closure $next)
-    {
-        $token = $request->bearerToken();
-        if ($token === null) {
-            return response()->json(['error' => ['code' => 'missing_token']], 401);
-        }
+Route::middleware('foxlogin.auth')->group(function () {
+    Route::get('/api/me', fn (Request $request) => ['id' => $request->foxUser()->sub]);
 
-        try {
-            $claims = TokenVerifier::verifyToken($token, [
-                'applicationId' => config('services.foxlogin.application_id'),
-            ]);
-        } catch (FoxLoginError $e) {
-            return response()->json(['error' => ['code' => $e->getErrorCode()]], $e->getStatus());
-        }
+    // Only users whose label "role" is (or contains) admin or editor; else 403 forbidden.
+    Route::delete('/api/users/{id}', DeleteUser::class)->middleware('foxlogin.label:role,admin,editor');
 
-        // A token with requirements still owed is refused here as 403 requirements_pending.
-        $request->attributes->set('foxlogin_claims', $claims);
-        return $next($request);
-    }
-}
+    // Only after a sign-in or step-up in the last 5 minutes with a second factor; else 403 step_up_required.
+    Route::post('/api/delete-account', DeleteAccount::class)->middleware('foxlogin.fresh:300,mfa');
+});
+
+// Signed-in or not: $request->foxUser() is the claims or null.
+Route::middleware('foxlogin.optional')->get('/api/feed', Feed::class);
 ```
 
-Register it in `bootstrap/app.php` (or `app/Http/Kernel.php` on Laravel <= 10) and apply it to any
-route group that requires a signed-in user:
+`$request->foxUser()` returns the verified `FoxLogin\SessionClaims` (also in
+`$request->attributes->get('foxUser')`). The raw `Cookie` header is read first, so a
+`foxlogin_token` cookie your frontend set works even in the `web` group, where `EncryptCookies`
+would drop it.
+
+#### Symfony (6.4, 7)
+
+Register the bundle and point a stateless firewall at the authenticator:
 
 ```php
-Route::middleware('foxlogin')->group(function () {
-    Route::get('/me', fn (Request $request) => $request->attributes->get('foxlogin_claims'));
-});
+// config/bundles.php
+return [
+    // ...
+    FoxLogin\Symfony\FoxLoginBundle::class => ['all' => true],
+];
 ```
+
+```yaml
+# config/packages/foxlogin.yaml
+foxlogin:
+  application_id: '%env(FOXLOGIN_APPLICATION_ID)%'
+  # role_label: role      # label whose values become roles: role=admin -> ROLE_ADMIN
+  # cookie: foxlogin_token # false: Authorization header only
+
+# config/packages/security.yaml
+security:
+  firewalls:
+    api:
+      pattern: ^/api
+      stateless: true
+      custom_authenticators: [FoxLogin\Symfony\FoxLoginAuthenticator]
+      entry_point: FoxLogin\Symfony\FoxLoginAuthenticator
+      access_denied_handler: FoxLogin\Symfony\JsonAccessDeniedHandler
+  access_control:
+    - { path: ^/api/admin, roles: ROLE_ADMIN }
+    - { path: ^/api, roles: ROLE_USER }
+```
+
+The signed-in user is a `FoxLogin\Symfony\FoxLoginUser` (`getClaims()`, `getUserIdentifier()`
+= the user id) with `ROLE_USER` plus `ROLE_<VALUE>` for each value of the role label, so
+`#[IsGranted('ROLE_ADMIN')]` works too; the claims are also the request attribute `foxUser`.
+For a recent sign-in check, call `TokenVerifier::requireFreshAuth($user->getClaims(), [...])`.
 
 ## Hosts and paths: the discovery document
 

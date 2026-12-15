@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added: Laravel and Symfony integrations
+
+- `FoxLogin\Laravel\FoxLoginServiceProvider` (package auto-discovery): the `foxlogin` config
+  (publish tag `foxlogin-config`), route middleware `foxlogin.auth`, `foxlogin.optional`,
+  `foxlogin.label:<key>,<values…>` and `foxlogin.fresh:<seconds>[,mfa]`, and
+  `$request->foxUser()`.
+- `FoxLogin\Symfony\FoxLoginBundle` with `FoxLoginAuthenticator` (stateless firewall
+  authenticator and entry point; roles from the `role` label), `FoxLoginUser` and
+  `JsonAccessDeniedHandler`.
+- `FoxLogin\Server\RequestAuth`: framework-neutral token reading (Bearer header, then the
+  `foxlogin_token` cookie), verification and label checks, used by both.
+- Errors are answered as `{"error": {"code", "message"}}`: `401 signed_out` / `invalid_token`,
+  `403 forbidden` / `requirements_pending` / `step_up_required`.
+- Laravel and Symfony are not dependencies: they are in `suggest` and `require-dev` only, and the
+  classes of these namespaces are loaded only by apps that use them.
+
 ### Security fix (fox-operations#3960): mandatory application id / audience
 
 - `TokenVerifier::verifyToken()` now requires the `applicationId` option by default. Every
