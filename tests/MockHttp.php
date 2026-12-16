@@ -18,7 +18,8 @@ use Psr\Http\Message\ResponseInterface;
  *
  * Queued responses answer the calls in order. Region lookups an older single-region server
  * doesn't know (`/v1/client/locate`, and `/v1/client/app` unless `$appConfig` is set) answer 404
- * without using the queue or being recorded, so the SDK falls back to the entry host. Set
+ * without using the queue or being recorded, so the SDK falls back to the entry host; so does
+ * the discovery document (a server without discovery: the built-in hosts and paths). Set
  * `$router` to answer every request from a function instead (multi-region tests).
  */
 final class MockHttp
@@ -48,6 +49,10 @@ final class MockHttp
         $stack->push(function (callable $next) {
             return function (RequestInterface $request, array $options) use ($next) {
                 $path = $request->getUri()->getPath();
+                if ($path === '/.well-known/foxlogin-configuration') {
+                    // A server without discovery: the SDK uses its built-in hosts and paths.
+                    return Create::promiseFor(new Response(404, [], '{"error":{"code":"not_found","message":"Not found"}}'));
+                }
                 if ($this->router === null
                     && ($path === '/v1/client/locate' || ($path === '/v1/client/app' && $this->appConfig === null))) {
                     return Create::promiseFor(new Response(404, [], '{"error":{"code":"not_found","message":"Not found"}}'));

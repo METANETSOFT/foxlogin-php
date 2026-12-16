@@ -18,7 +18,12 @@ final class Application
         /** @var array{mode: string, countries: array<int, string>} */
         public readonly array $countryRestriction,
         public readonly string $publishableKey,
-        public readonly string $createdAt
+        public readonly string $createdAt,
+        /**
+         * The algorithm the application signs its tokens with (`EdDSA` or `ML-DSA-44`); pass it
+         * to `TokenVerifier::verifyToken()` as `algorithm`. `null` from older servers.
+         */
+        public readonly ?string $tokenAlg = null
     ) {
     }
 
@@ -39,7 +44,8 @@ final class Application
                 ? $data['country_restriction']
                 : ['mode' => 'all', 'countries' => []],
             (string) $data['publishable_key'],
-            (string) $data['created_at']
+            (string) $data['created_at'],
+            is_string($data['token_alg'] ?? null) ? $data['token_alg'] : null
         );
     }
 }
