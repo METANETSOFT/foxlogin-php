@@ -20,7 +20,7 @@ use GuzzleHttp\ClientInterface;
 
 /**
  * The frontend core client (publishable key): configuration, sign-up (one call or in steps,
- * with an email, a phone or a username; guests), password and code sign-in, password reset,
+ * with an email, a phone or a username), password and code sign-in, password reset,
  * requirements (`completeRequirements()`), the second sign-in step with a code
  * (`verifyMfa()`), tokens and refresh, profile, own sessions (`request('client.sessions.list')`),
  * sign-out, plus locate / availability / IP checks and discovery requests.
@@ -916,29 +916,6 @@ class FoxLoginFrontend
             $out['channel'] = $result['channel'];
         }
         return $out;
-    }
-
-    /**
-     * A guest account: nothing but a country (plus optional `name` and `profile`); the user
-     * gets a random username `guest-xxxxx` and is signed in. They can add an email or a phone
-     * later (`Identifiers::startIdentifierChange()`). Needs guests turned on for the application
-     * (`getAppConfig()->guestEnabled()`), else `403 guest_disabled`.
-     *
-     * @param array{country: string, name?: string, profile?: array<string, mixed>} $input
-     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}|array{status: 'requirements', requirements: list<string>, details: array{fields: list<string>, identifiers: list<string>, verify: list<array<string, mixed>>}, requirementsToken: string, expiresIn: int, user: ?User}
-     */
-    public function signUpAsGuest(array $input): array
-    {
-        self::refuseLabels($input['labels'] ?? null);
-        Support::checkProfilePhone(is_array($input['profile'] ?? null) ? $input['profile'] : null);
-        $body = ['country' => (string) $input['country']];
-        foreach (['name', 'profile'] as $key) {
-            if (isset($input[$key])) {
-                $body[$key] = $input[$key];
-            }
-        }
-        [$result, $host] = $this->postToCountry('/v1/client/sign_up/guest', $body, (string) $input['country']);
-        return $this->outcome($result ?? [], $host);
     }
 
     /**

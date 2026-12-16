@@ -167,7 +167,7 @@ password: `401 invalid_credentials`.
 ### Email, phone or username (flexible identifiers)
 
 An application chooses which identifiers its users have: `email`, `phone` (international
-format) and `username`, each `required`, `optional` or `off`, and whether guests may sign up.
+format) and `username`, each `required`, `optional` or `off`.
 `User::$email` can be `null`; `User::$phone`, `$phoneVerified`, `$username` and `$identifiers`
 (a list of `FoxLogin\Identifier`) hold the rest, and `$user->displayIdentifier()` picks one to
 show.
@@ -175,7 +175,6 @@ show.
 ```php
 $app = $fox->getAppConfig();
 $app->identifierMode('phone');   // 'required' | 'optional' | 'off' ("on" is read as "optional")
-$app->guestEnabled();            // a "Continue as guest" button
 $app->defaultCallingCode();      // e.g. '90' to prefill the phone input
 
 // Sign up with any identifier the application allows (at least one):
@@ -184,7 +183,6 @@ $fox->signUp(['phone' => '+90 532 123 45 67', 'password' => $pw, 'country' => 'T
 $fox->verifySignUp(['phone' => '+905321234567', 'code' => '123456']);
 
 $fox->signUp(['username' => 'ece', 'password' => $pw, 'country' => 'TR']); // signed in at once
-$fox->signUpAsGuest(['country' => 'TR']);  // 403 guest_disabled when the application has no guests
 
 // One sign-in box: an email, a phone number or a username.
 $fox->signIn(['identifier' => $typed, 'password' => $pw]);
@@ -778,7 +776,7 @@ and `getDetails()` (e.g. `['user_id' => '...']` on `email_exists`).
 Compare codes with `$e->is(FoxLoginError::LINK_STALE)`. Constants for the identifier codes:
 `STRONG_FACTOR_REQUIRED`, `LINK_STALE`, `REQUIREMENTS_PENDING`, `IDENTIFIER_TAKEN`,
 `IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`, `IDENTIFIERS_FROZEN`,
-`LABELS_NOT_ALLOWED`, `GUEST_DISABLED`, `MISSING_IDENTIFIER`, `PLAN_LIMIT`,
+`LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER`, `PLAN_LIMIT`,
 `CUSTOM_FIELD_NOT_DELETABLE`, `INVALID_EMAIL`, `INVALID_PHONE`, `INVALID_USERNAME`.
 
 ## Testing your own code against this SDK

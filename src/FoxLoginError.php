@@ -28,8 +28,6 @@ class FoxLoginError extends \RuntimeException
     public const IDENTIFIERS_FROZEN = 'identifiers_frozen';
     /** 400: users do not choose labels at sign-up; your backend sets them (`setLabels`). */
     public const LABELS_NOT_ALLOWED = 'labels_not_allowed';
-    /** 403: the application does not offer guest accounts. */
-    public const GUEST_DISABLED = 'guest_disabled';
     /** 400: no email, phone or username was given. */
     public const MISSING_IDENTIFIER = 'missing_identifier';
     /** 401: `VerifyOptions.applicationId` (or `multiApp`) was not given to `TokenVerifier::verifyToken()`. */

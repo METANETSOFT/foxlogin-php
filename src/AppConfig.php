@@ -69,11 +69,11 @@ final class AppConfig
         public readonly ?array $passkeys = null,
         /**
          * Which identifiers sign-up takes and the sign-in box accepts: `email`, `phone` and
-         * `username` (each `off`, `optional` or `required`), `guest` (guest accounts on) and
+         * `username` (each `off`, `optional` or `required`) and
          * `default_calling_code` (digits such as `90`, which turns a national number typed in the
          * sign-in box into `+90…`; null when unset). `null` from older servers (email only).
          *
-         * @var array{email: string, phone: string, username: string, guest: bool, default_calling_code: ?string}|null
+         * @var array{email: string, phone: string, username: string, default_calling_code: ?string}|null
          */
         public readonly ?array $identifiers = null
     ) {
@@ -118,7 +118,6 @@ final class AppConfig
                     'email' => self::mode($data['identifiers']['email'] ?? 'required'),
                     'phone' => self::mode($data['identifiers']['phone'] ?? 'off'),
                     'username' => self::mode($data['identifiers']['username'] ?? 'off'),
-                    'guest' => ($data['identifiers']['guest'] ?? false) === true,
                     'default_calling_code' => is_string($data['identifiers']['default_calling_code'] ?? null)
                         && $data['identifiers']['default_calling_code'] !== ''
                         ? $data['identifiers']['default_calling_code'] : null,
@@ -152,12 +151,6 @@ final class AppConfig
             'username' => $this->usernameSignIn() ? $this->fieldMode('username') : 'off',
             default => 'off',
         };
-    }
-
-    /** Whether the application offers guest accounts (`FoxLogin::signUpAsGuest()`). */
-    public function guestEnabled(): bool
-    {
-        return ($this->identifiers['guest'] ?? false) === true;
     }
 
     /** The calling code the sign-in box adds to a national number (e.g. `90`), or null. */

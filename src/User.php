@@ -33,7 +33,7 @@ final class User
         public readonly ?string $phone = null,
         /** Whether that phone number is verified (false without one). */
         public readonly bool $phoneVerified = false,
-        /** The primary username, or null (guests get `guest-xxxxx`). */
+        /** The primary username, or null. */
         public readonly ?string $username = null,
         /**
          * Every identifier of the user, when the server sends them (the Management API does;

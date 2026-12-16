@@ -21,7 +21,7 @@ use Psr\Http\Message\RequestInterface;
 /**
  * Flexible sign-in identifiers: users with an email, a phone or a username (email may be
  * absent), the `requirements` sign-in status and its restricted token, identifier management,
- * guests, the new error codes and the server calls (identifiers, labels, link checks).
+ * the new error codes and the server calls (identifiers, labels, link checks).
  */
 final class FlexibleIdentifiersTest extends TestCase
 {
@@ -154,9 +154,9 @@ final class FlexibleIdentifiersTest extends TestCase
             'identifiers' => ['email' => 'optional', 'phone' => 'required', 'username' => 'on', 'guest' => true, 'default_calling_code' => '90'],
             'label_groups' => [['key' => 'ignored']],
         ]);
-        self::assertSame(['email' => 'optional', 'phone' => 'required', 'username' => 'optional', 'guest' => true, 'default_calling_code' => '90'], $config->identifiers);
+        // An extra `guest` key from older servers is ignored.
+        self::assertSame(['email' => 'optional', 'phone' => 'required', 'username' => 'optional', 'default_calling_code' => '90'], $config->identifiers);
         self::assertSame('required', $config->identifierMode('phone'));
-        self::assertTrue($config->guestEnabled());
         self::assertSame('90', $config->defaultCallingCode());
         self::assertSame('optional', $config->fieldMode('email'));
         self::assertSame('optional', $config->fieldMode('nickname'), '"on" is an alias of "optional"');
@@ -168,7 +168,6 @@ final class FlexibleIdentifiersTest extends TestCase
         self::assertNull($old->identifiers);
         self::assertSame('required', $old->identifierMode('email'));
         self::assertSame('off', $old->identifierMode('phone'));
-        self::assertFalse($old->guestEnabled());
         self::assertNull($old->defaultCallingCode());
     }
 
@@ -184,12 +183,13 @@ final class FlexibleIdentifiersTest extends TestCase
             'REQUIREMENTS_PENDING' => 'requirements_pending', 'IDENTIFIER_TAKEN' => 'identifier_taken',
             'IDENTIFIER_CHANGE_REQUIRED' => 'identifier_change_required', 'LAST_IDENTIFIER' => 'last_identifier',
             'REQUIRED_IDENTIFIER' => 'required_identifier', 'IDENTIFIERS_FROZEN' => 'identifiers_frozen',
-            'LABELS_NOT_ALLOWED' => 'labels_not_allowed', 'GUEST_DISABLED' => 'guest_disabled',
+            'LABELS_NOT_ALLOWED' => 'labels_not_allowed',
             'MISSING_IDENTIFIER' => 'missing_identifier', 'INVALID_EMAIL' => 'invalid_email',
             'INVALID_PHONE' => 'invalid_phone', 'INVALID_USERNAME' => 'invalid_username',
         ] as $name => $code) {
             self::assertSame($code, constant(FoxLoginError::class . '::' . $name));
         }
+        self::assertFalse(defined(FoxLoginError::class . '::GUEST_DISABLED'));
     }
 
     public function testServerErrorCodesPassThroughWithTheirDetails(): void
@@ -248,21 +248,9 @@ final class FlexibleIdentifiersTest extends TestCase
         self::assertSame([], $f->api());
     }
 
-    public function testGuestSignUp(): void
+    public function testNoGuestSignUpOnTheFrontend(): void
     {
-        $f = self::fake([
-            'POST tr.auth.foxlogin.app/v1/client/sign_up/guest' => static fn (RequestInterface $r): array => [200, array_merge(['user' => array_merge(self::phoneUser(), ['region' => 'TR', 'id' => 'usr_tr_1', 'username' => 'guest-ab12c']), 'echo' => self::body($r)], Fixtures::pair(1))],
-        ]);
-        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $f->client]);
-        $r = $fox->signUpAsGuest(['country' => 'TR']);
-        self::assertSame('signed_in', $r['status']);
-        self::assertSame('guest-ab12c', $r['user']->username);
-        $guest = array_values(array_filter($f->calls, static fn (RequestInterface $r): bool => $r->getUri()->getPath() === '/v1/client/sign_up/guest'));
-        self::assertSame(['country' => 'TR'], self::body($guest[0]));
-
-        $off = self::fake(['POST /v1/client/sign_up/guest' => [403, ['error' => ['code' => 'guest_disabled', 'message' => 'No guests.']]]]);
-        $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $off->client]);
-        self::assertSame(FoxLoginError::GUEST_DISABLED, self::code(fn () => $fox->signUpAsGuest(['country' => 'DE'])));
+        self::assertFalse(method_exists(FoxLogin::class, 'signUpAsGuest'));
     }
 
     // ---- Sign-in with an identifier ----
@@ -557,6 +545,19 @@ final class FlexibleIdentifiersTest extends TestCase
         ], $http->lastRequestBody());
 
         self::assertSame(FoxLoginError::MISSING_IDENTIFIER, self::code(fn () => $server->createUser('app_1', ['country' => 'TR'])));
+    }
+
+    public function testCreateUserWithAUsernameAPasswordAndACountryOnly(): void
+    {
+        // A guest: your server creates a username account (no email, no phone).
+        $http = new MockHttp();
+        $server = new FoxLoginServer(['secretKey' => 'sk_live_eu_x', 'httpClient' => $http->client, 'baseUrl' => 'https://api.test']);
+        $http->queue(201, self::phoneUser());
+        $server->createUser('app_1', ['username' => 'guest-7f3k', 'password' => 's3cret!pass', 'country' => 'TR']);
+        self::assertSame('POST', $http->lastRequest()?->getMethod());
+        self::assertSame([
+            'username' => 'guest-7f3k', 'country' => 'TR', 'name' => null, 'labels' => [], 'password' => 's3cret!pass',
+        ], $http->lastRequestBody());
     }
 
     public function testUpdateUserListUsersAndSetLabels(): void

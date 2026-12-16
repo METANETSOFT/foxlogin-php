@@ -117,6 +117,28 @@ final class FoxLoginAdminV011Test extends TestCase
         }
     }
 
+    public function testUpdateApplicationSendsSecuritySettings(): void
+    {
+        $this->http->queue(200, self::app());
+        $this->admin()->updateApplication('app_1', [
+            'password' => ['min_length' => 12, 'require_symbol' => true, 'leaked_check' => true],
+            'lockout' => ['enabled' => true, 'max_attempts' => 5, 'window_minutes' => 15, 'lock_minutes' => 30],
+            'session' => ['lifetime_minutes' => 1440, 'idle_timeout_minutes' => null],
+            'blockDisposableEmail' => true,
+            'allowedOrigins' => [],
+            'mfa' => ['policy' => 'required'],
+        ]);
+        self::assertSame('PATCH api.test/v1/applications/app_1', $this->sent());
+        self::assertSame([
+            'password' => ['min_length' => 12, 'require_symbol' => true, 'leaked_check' => true],
+            'lockout' => ['enabled' => true, 'max_attempts' => 5, 'window_minutes' => 15, 'lock_minutes' => 30],
+            'session' => ['lifetime_minutes' => 1440, 'idle_timeout_minutes' => null],
+            'mfa' => ['policy' => 'required'],
+            'block_disposable_email' => true,
+            'allowed_origins' => [],
+        ], $this->http->lastRequestBody());
+    }
+
     public function testCreateClaimLink(): void
     {
         $this->http->queue(200, ['claim_url' => 'https://dashboard.foxlogin.app/claim/clm_1']);

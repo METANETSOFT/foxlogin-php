@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Application update carries every setting
+
+- `updateApplication()` documents every setting (`password`, `lockout`, `session`,
+  `block_disposable_email`, `allowed_origins`, …) and accepts their camelCase spellings
+  (`blockDisposableEmail`, `allowedOrigins`, `passwordReset`, `signInRedirects`, `signUp`,
+  `userFields`, `tokenAlg`, `redirectUrls`, `countryRestriction`) as well as `signIn`.
+
+### Guest accounts removed
+
+Fox Login no longer has a special guest-account system (`POST /v1/client/sign_up/guest`, the
+app setting and the `guest_disabled` / `guest_name_unavailable` errors are gone).
+
+- Removed `signUpAsGuest()`, `AppConfig::guestEnabled()` and the `guest` key of
+  `AppConfig::$identifiers` (an extra `guest` key from older servers is ignored), and
+  `FoxLoginError::GUEST_DISABLED`.
+- Guests are now ordinary username accounts that **your server** creates with the secret key:
+  `$server->createUser($appId, ['username' => $name, 'password' => $pw, 'country' => 'TR'])`
+  (no email or phone). The app then signs in with username and password.
+- `Identifier::$source` can still be `guest` on accounts made before.
+
 ### Security fix (fox-operations#3960): mandatory application id / audience
 
 - `TokenVerifier::verifyToken()` now requires the `applicationId` option by default. Every
@@ -38,14 +58,14 @@
     `identifiers`, `frozen`, `identifierChange` and `displayIdentifier()`.
   - `SessionClaims` gains `phoneNumber`, `phoneNumberVerified`, `preferredUsername` and `req`
     (with `hasRequirements()`).
-  - `AppConfig::$identifiers` (`email` / `phone` / `username` modes, `guest`,
-    `default_calling_code`) with `identifierMode()`, `guestEnabled()`, `defaultCallingCode()`.
+  - `AppConfig::$identifiers` (`email` / `phone` / `username` modes,
+    `default_calling_code`) with `identifierMode()`, `defaultCallingCode()`.
     Field mode `on` is read as `optional`. Custom fields carry `off_since`
     (`customFieldOffSince()`).
   - `signUp()` takes `email`, `phone` and/or `username` (at least one) and returns
     `verification_sent` with its `channel`, or signs in at once for a username only.
     `verifySignUp()` and the sign-up steps (`startSignUp`, `checkSignUpCode`,
-    `completeSignUp`) take `email`, `phone` or `identifier`. New `signUpAsGuest()`.
+    `completeSignUp`) take `email`, `phone` or `identifier`.
   - `sendSignInCode(['identifier'])` and the new `verifySignInCode()` use
     `/v1/client/sign_in/code`. `startPasswordReset()` / `confirmPasswordReset()` and
     `locate()` take `identifier`. New `hostForIdentifier()`.

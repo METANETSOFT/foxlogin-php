@@ -159,24 +159,64 @@ class FoxLoginServer
         return Application::fromArray($this->call('POST', '/applications', $body) ?? []);
     }
 
+    /** camelCase keys `updateApplication()` accepts for the API's snake_case names. */
+    private const UPDATE_ALIASES = [
+        'signIn' => 'sign_in',
+        'tokenAlg' => 'token_alg',
+        'userFields' => 'user_fields',
+        'blockDisposableEmail' => 'block_disposable_email',
+        'passwordReset' => 'password_reset',
+        'signInRedirects' => 'sign_in_redirects',
+        'signUp' => 'sign_up',
+        'redirectUrls' => 'redirect_urls',
+        'allowedOrigins' => 'allowed_origins',
+        'countryRestriction' => 'country_restriction',
+    ];
+
     /**
      * Changes settings of an application; send only what changes. The body goes under the API's
-     * names (`sign_in`, `mfa`, `passkeys`, `hosted` are merged key by key, the others replace the
-     * stored value); `signIn` is accepted for `sign_in`.
+     * names; objects such as `sign_in`, `password`, `lockout`, `session`, `mfa`, `captcha`,
+     * `passkeys` and `hosted` are merged key by key, lists replace the stored value. The
+     * camelCase spellings (`signIn`, `blockDisposableEmail`, `allowedOrigins`, …) are accepted
+     * too.
+     *
+     * Security settings: `password` (`min_length`, `require_digit`, `require_mixed_case`,
+     * `require_symbol`, `leaked_check`), `lockout` (`enabled`, `max_attempts`,
+     * `window_minutes`, `lock_minutes`), `session` (`lifetime_minutes`, `idle_timeout_minutes`;
+     * `null` turns the idle timeout off), `block_disposable_email`, and `allowed_origins` (the
+     * browser origins that may use the publishable key, at most 20; replaces the list, `[]`
+     * allows every origin).
      *
      * ```php
      * // Users may sign in with their username (needs the `username` user field on,
      * // else `400 username_field_off`).
      * $admin->updateApplication('app_…', ['sign_in' => ['username' => true]]);
+     * $admin->updateApplication('app_…', [
+     *     'lockout' => ['enabled' => true, 'max_attempts' => 5],
+     *     'block_disposable_email' => true,
+     *     'allowed_origins' => ['https://shop.example'],
+     * ]);
      * ```
      *
-     * @param array<string, mixed> $input
+     * @param array{
+     *     name?: string, description?: string, region?: string, sector?: string|null,
+     *     token_alg?: string, user_fields?: array<string, mixed>, identifiers?: array<string, mixed>,
+     *     sign_in?: array<string, mixed>, password?: array<string, mixed>, lockout?: array<string, mixed>,
+     *     session?: array<string, mixed>, block_disposable_email?: bool, password_reset?: array<string, mixed>,
+     *     sign_in_redirects?: array<string, mixed>, sign_up?: array<string, mixed>, mfa?: array<string, mixed>,
+     *     redirect_urls?: list<string>, allowed_origins?: list<string>, sms?: array<string, mixed>,
+     *     hosted?: array<string, mixed>, country_restriction?: array<string, mixed>,
+     *     providers?: array<string, mixed>, captcha?: array<string, mixed>, passkeys?: array<string, mixed>,
+     *     ...
+     * } $input
      */
     public function updateApplication(string $appId, array $input): Application
     {
-        if (array_key_exists('signIn', $input)) {
-            $input['sign_in'] = $input['signIn'];
-            unset($input['signIn']);
+        foreach (self::UPDATE_ALIASES as $alias => $name) {
+            if (array_key_exists($alias, $input)) {
+                $input[$name] = $input[$alias];
+                unset($input[$alias]);
+            }
         }
         return Application::fromArray($this->call('PATCH', '/applications/' . rawurlencode($appId), $input) ?? []);
     }
