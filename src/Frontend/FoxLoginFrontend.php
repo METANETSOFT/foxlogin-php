@@ -533,7 +533,8 @@ class FoxLoginFrontend
 
     /**
      * The region the signed-in account lives in: the user's `region`, else the `rgn` claim of the
-     * access token, else the region in the user id (`usr_tr_…`). Null when none names one.
+     * access token, else the region in the user id (`usr_tr_…`, or `usr_eu1_…` with the number of
+     * the server that made it). Null when none names one.
      */
     private function accountRegion(User $user, string $accessToken): ?string
     {
@@ -549,7 +550,7 @@ class FoxLoginFrontend
                 return strtoupper($rgn);
             }
         }
-        return preg_match('/^usr_([a-z]{2})_/', $user->id, $m) === 1 ? strtoupper($m[1]) : null;
+        return preg_match('/^usr_([a-z]{2})(?:[1-9][0-9]*)?_/', $user->id, $m) === 1 ? strtoupper($m[1]) : null;
     }
 
     /**

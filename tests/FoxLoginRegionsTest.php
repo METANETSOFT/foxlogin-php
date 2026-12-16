@@ -184,6 +184,17 @@ final class FoxLoginRegionsTest extends TestCase
         }
     }
 
+    public function testAUsrIdWithAServerNumberNamesTheRegionToo(): void
+    {
+        // User ids name the server that made them (`usr_tr1_…`); older ids the region only.
+        foreach (['usr_tr1_k3j9ab', 'usr_tr12_k3j9ab', 'usr_tr_k3j9ab'] as $id) {
+            $this->signedInHosts = [];
+            $fox = $this->fox(self::stored(null, self::user('', $id), 'opaque'));
+            $fox->stepUp(['password' => 'pw']);
+            self::assertSame([self::TR], $this->signedInHosts, $id);
+        }
+    }
+
     public function testACallAfterSignInFollows409WrongRegionOnceAndRemembersTheHost(): void
     {
         $this->wrongRegion = true;
