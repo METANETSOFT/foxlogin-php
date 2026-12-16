@@ -1,0 +1,100 @@
+name: release
+# Releases come from `main`. Packagist takes versions from git tags (composer.json has no
+# `version` field on purpose), so the release version is the newest `## <version> — <date>`
+# heading of CHANGELOG.md. A merge to `main` whose version has no `v<version>` tag yet runs the
+# tests, then creates the tag and its GitHub Release (notes from that changelog section);
+# Packagist's GitHub hook picks the new tag up. A pushed `v*` tag gets its GitHub Release too,
+# and a manual run does what a merge does.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      create_release: ${{ steps.v.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n -E 's/^## ([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*)( .*)?$/\1/p' CHANGELOG.md | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::CHANGELOG.md has no '## <version>' heading."
+            exit 1
+          fi
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$REF_NAME" != "$tag" ]; then
+              echo "::error::Tag $REF_NAME does not match the newest CHANGELOG.md version ($version)."
+              exit 1
+            fi
+            if gh release view "$tag" > /dev/null 2>&1; then
+              echo "The GitHub Release $tag exists."
+              echo "create_release=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "create_release=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "$tag already exists: nothing to release."
+            echo "create_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing $tag."
+            echo "create_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: check
+    if: needs.check.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: sodium, json
+          coverage: none
+      - run: composer install --prefer-dist --no-progress
+      - run: vendor/bin/phpunit
+
+  github-release:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          awk -v v="$VERSION" '
+            index($0, "## " v " ") == 1 || $0 == "## " v { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no '## $VERSION' section."
+            exit 1
+          fi
+          prerelease=""
+          case "$VERSION" in *[a-z]*) prerelease="--prerelease" ;; esac
+          # On a tag push the tag exists and the release attaches to it; otherwise this creates
+          # the tag at the merged commit.
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md $prerelease
