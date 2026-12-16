@@ -11,10 +11,10 @@ sessions) and server-side token verification + management API.
 composer require metanetsoft/foxlogin
 ```
 
-Pre-release 0.11.0-beta.1 (SDK contract 0.11), once the `v0.11.0-beta.1` tag is published:
+Current release: 0.12.0 (SDK contract 0.11):
 
 ```bash
-composer require metanetsoft/foxlogin:0.11.0-beta.1
+composer require metanetsoft/foxlogin:^0.12
 ```
 
 Requires PHP >= 8.1 with the `sodium` extension (bundled with PHP by default; verify with
