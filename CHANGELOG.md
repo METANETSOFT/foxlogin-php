@@ -22,6 +22,20 @@ app setting and the `guest_disabled` / `guest_name_unavailable` errors are gone)
   (no email or phone). The app then signs in with username and password.
 - `Identifier::$source` can still be `guest` on accounts made before.
 
+### Identifier changes need a strong second factor, not a code to the old value
+
+- New `FoxLoginError::IDENTIFIER_CHANGE_2FA_REQUIRED` (`identifier_change_2fa_required`):
+  `updateProfile()` that would change email, phone or username now throws `409
+  identifier_change_2fa_required` (was `identifier_change_required`) with `details` `field`,
+  `factors` (strong factors the account has; empty: set one up first) and `steps`
+  (`['factor', 'new_code']`). `identifier_change_required` stays the Management API code
+  (`updateUser()`); the application owner changes identifiers directly with
+  `addUserIdentifier()` / `updateUserIdentifier()` / `deleteUserIdentifier()` (no codes, no 2FA).
+- Identifier changes run `factor` then `new_code` (email, phone) or `factor` only (delete,
+  username); no code is sent to the old value.
+- **Deprecated:** `submitOldCode()` (`FoxLogin` and `Frontend\Identifiers`) keeps working, but
+  only changes started before 2026-12-15 carry a legacy `old_code` step.
+
 ### Security fix (fox-operations#3960): mandatory application id / audience
 
 - `TokenVerifier::verifyToken()` now requires the `applicationId` option by default. Every

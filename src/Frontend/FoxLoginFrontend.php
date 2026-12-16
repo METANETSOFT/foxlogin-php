@@ -1410,13 +1410,15 @@ class FoxLoginFrontend
      * The signed-in user changes their own details: `name` and the application's user fields
      * marked "user can edit". `null` (or `''`) removes a value unless the field is required.
      * Errors: `field_not_editable`, `missing_field`, `invalid_field` (400), `field_taken` (409),
-     * `identifier_change_required` (409: email, phone and username change through
-     * `Identifiers::startIdentifierChange()`); `getDetails()['field']` names the field. Updates
+     * `identifier_change_2fa_required` (409: email, phone and username change through
+     * `Identifiers::startIdentifierChange()` with a strong second factor; `getDetails()` has
+     * `field`, `factors` and `steps` `['factor', 'new_code']`); `getDetails()['field']` names
+     * the field. Updates
      * the stored user. While a sign-in waits for `data_required`, this fills in what it owes;
      * then call `completeRequirements()`.
      *
      * ```php
-     * $fox->updateProfile(['name' => 'Ece', 'profile' => ['username' => 'ece']]);
+     * $fox->updateProfile(['name' => 'Ece', 'profile' => ['company' => 'Anka']]);
      * ```
      *
      * @param array{name?: string|null, profile?: array<string, mixed>} $input

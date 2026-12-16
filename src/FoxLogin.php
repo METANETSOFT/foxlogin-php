@@ -486,7 +486,10 @@ final class FoxLogin extends FoxLoginFrontend
     }
 
     /**
-     * The code sent to the value being changed.
+     * The code sent to the value being changed (the legacy `old_code` step).
+     *
+     * @deprecated Only identifier changes started before 2026-12-15 carry an `old_code` step;
+     *             new changes run `factor` then `new_code` (email, phone) or `factor` only.
      *
      * @return array{id: string, action: string, kind: string, steps: list<array{step: string, done: bool}>, factors: list<string>, expiresAt: ?string}
      */
