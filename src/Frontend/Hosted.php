@@ -30,16 +30,21 @@ final class Hosted
     }
 
     /**
-     * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages.
-     * Keep `verifier` (in the user's PHP session) until the return.
+     * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages
+     * and for magic links. Keep `verifier` (in the user's PHP session) until the return.
      *
      * @return array{verifier: string, challenge: string}
      */
     public static function createPkce(): array
     {
         $verifier = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
-        $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
-        return ['verifier' => $verifier, 'challenge' => $challenge];
+        return ['verifier' => $verifier, 'challenge' => self::pkceChallenge($verifier)];
+    }
+
+    /** @internal The S256 challenge of a PKCE verifier (RFC 7636): base64url, no padding. */
+    public static function pkceChallenge(string $verifier): string
+    {
+        return rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
     }
 
     /**

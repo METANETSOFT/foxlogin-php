@@ -117,8 +117,10 @@ final class FoxLogin extends FoxLoginFrontend
     /**
      * Call on the redirect URI with its query parameters (`$_GET`), for every provider and for
      * magic links. Returns `null` when they are not a Fox Login return; a magic link
-     * (`fox_magic`) signs in without a state check (it may be opened in another browser than the
-     * one that asked for it); otherwise signs in (`signed_in` / `mfa_required` /
+     * (`fox_magic`) signs in with the verifier `sendMagicLink()` kept, not with the state
+     * (`link_other_browser` in another browser than the one that asked; when your application
+     * kept the verifier itself, call `Frontend\MagicLink::handleMagicLinkRedirect()` with it);
+     * otherwise signs in (`signed_in` / `mfa_required` /
      * `mfa_setup_required`, the code is exchanged at `fox_region`), or, for a new user, asks
      * first: `country_required` (the country) or `profile_required` (the application's required
      * fields in `fields`, plus the country when `country` is null). Then call
@@ -223,7 +225,17 @@ final class FoxLogin extends FoxLoginFrontend
      * application's redirect URLs), with `fox_magic` and `fox_region` in the query:
      * `handleRedirect($_GET)` signs in there. Always resolves to `['status' => 'link_sent']`.
      *
-     * @param array{email: string, redirectUri: string} $input
+     * The link works once, for 15 minutes, and only for the visitor who asked: the SDK keeps a
+     * PKCE verifier in the client's `storage` and sends its challenge. Asking again keeps the
+     * verifier, so an earlier link still works. The email also carries a six-digit code for
+     * `signInWithMagicLinkCode()`.
+     *
+     * The verifier must still be there on the next request: use `PhpSessionStorage` (the
+     * visitor's PHP session). Without it, keep the verifier yourself: pass the `challenge` of
+     * `createPkce()` as `codeChallenge` (nothing is stored then) and the `verifier` as
+     * `codeVerifier` when the visitor returns.
+     *
+     * @param array{email: string, redirectUri: string, codeChallenge?: ?string} $input
      * @return array{status: string}
      */
     public function sendMagicLink(array $input): array
@@ -233,15 +245,34 @@ final class FoxLogin extends FoxLoginFrontend
 
     /**
      * Signs in with the token of a magic link (`fox_magic`), at the region it names
-     * (`fox_region`; left out, the entry host). No state check: the link may be opened in another
-     * browser than the one that asked for it.
+     * (`fox_region`; left out, the entry host), with the verifier `sendMagicLink()` kept, or
+     * `codeVerifier` when your application kept it.
      *
-     * @param array{token: string, region?: ?string} $input
+     * Opened by somebody who did not ask for the link, it throws `link_other_browser` (400):
+     * nobody is signed in and the link stays usable in the browser that asked.
+     *
+     * @param array{token: string, region?: ?string, codeVerifier?: ?string} $input
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
      */
     public function signInWithMagicLink(array $input): array
     {
         return Frontend\MagicLink::signInWithMagicLink($this, $input);
+    }
+
+    /**
+     * For an email opened on another device: the six-digit code from the same email, typed into
+     * the browser that asked for the link, signs that browser in.
+     *
+     * Throws `magic_link_not_started` (status 0, nothing is sent) when there is no live verifier
+     * and no `codeVerifier` was passed, `invalid_code` for a wrong code and `too_many_wrong_codes`
+     * (wait `getRetryAfter()` seconds; the link itself keeps working).
+     *
+     * @param array{email: string, code: string, codeVerifier?: ?string} $input
+     * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string, factors?: list<string>}
+     */
+    public function signInWithMagicLinkCode(array $input): array
+    {
+        return Frontend\MagicLink::signInWithMagicLinkCode($this, $input);
     }
 
 
@@ -401,8 +432,8 @@ final class FoxLogin extends FoxLoginFrontend
 
 
     /**
-     * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages.
-     * Keep `verifier` (in the user's PHP session) until the return.
+     * A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages
+     * and for magic links. Keep `verifier` (in the user's PHP session) until the return.
      *
      * @return array{verifier: string, challenge: string}
      */

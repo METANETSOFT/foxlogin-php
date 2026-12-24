@@ -1670,6 +1670,22 @@ class FoxLoginFrontend
         return $session->user;
     }
 
+    /** @internal A value kept in the session storage next to the session (`<session key>:<name>`). */
+    public function keptValue(string $name): ?string
+    {
+        return $this->storage->get($this->storageKey . ':' . $name);
+    }
+
+    /** @internal Keeps a value next to the session; null removes it. */
+    public function keepValue(string $name, ?string $value): void
+    {
+        if ($value === null) {
+            $this->storage->remove($this->storageKey . ':' . $name);
+        } else {
+            $this->storage->set($this->storageKey . ':' . $name, $value);
+        }
+    }
+
     /** @internal The stored session's id; null when signed out or stored before 0.10.0. */
     public function sessionId(): ?string
     {

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.12.1 — 24 December 2026
+
+**Fixed: magic-link sign-in.** In 1.12.0 and earlier `sendMagicLink()` failed with
+`400 invalid_code_challenge`, so nobody could sign in with a magic link. Fox Login ties a link to
+the browser that asked for it (PKCE, S256), and this SDK did not send the PKCE values. Now it does.
+Nothing breaks: existing calls keep their form.
+
+- `sendMagicLink()` makes a verifier, keeps it in the client's `storage` for 15 minutes
+  (`<session key>:magic`) and sends its challenge. `signInWithMagicLink()`,
+  `MagicLink::handleMagicLinkRedirect()` and `FoxLogin::handleRedirect()` send the verifier and
+  remove it after the sign-in. The verifier has to survive until the link comes back: use
+  `PhpSessionStorage`, or keep it yourself (next point). See "Magic links" in the README.
+- New optional values for applications that keep the verifier themselves: `codeChallenge` of
+  `sendMagicLink()`, `codeVerifier` of `signInWithMagicLink()` and `signInWithMagicLinkCode()`,
+  and a third argument `['codeVerifier' => …]` of `MagicLink::handleMagicLinkRedirect()`. Make the
+  pair with `FoxLogin::createPkce()`.
+- New `signInWithMagicLinkCode(['email' => …, 'code' => …])`: the six-digit code from the same
+  email, for a link opened on another device. Throws `magic_link_not_started` when this visitor
+  did not ask for a link in the last 15 minutes.
+- A link opened in another browser throws `link_other_browser`: nobody is signed in and the link
+  stays usable. The documentation said such a link would sign in; it does not.
+
 ## 1.12.0 — 16 December 2026
 
 First stable release. Same API as 0.12.0; from now on we follow semantic versioning (breaking

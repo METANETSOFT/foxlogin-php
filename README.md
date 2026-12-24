@@ -11,7 +11,7 @@ sessions) and server-side token verification + management API.
 composer require metanetsoft/foxlogin
 ```
 
-Current release: 1.12.0 (SDK contract 0.11):
+Current release: 1.12.1 (SDK contract 0.11):
 
 ```bash
 composer require metanetsoft/foxlogin:^1.12
@@ -42,7 +42,7 @@ calls are never loaded (an application without passkeys never reads `Passkeys.ph
 | Class | Functions |
 |---|---|
 | `FoxLogin\Frontend\Social` | `googleSignInUrl`, `oauthSignInUrl` (Google, Microsoft, GitHub, Apple), `handleRedirect` (social returns only), `exchangeGoogleCode`, `completeGoogleSignUp` |
-| `FoxLogin\Frontend\MagicLink` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink` |
+| `FoxLogin\Frontend\MagicLink` | `sendMagicLink`, `handleMagicLinkRedirect`, `signInWithMagicLink`, `signInWithMagicLinkCode` |
 | `FoxLogin\Frontend\Passkeys` | `startPasskeyRegistration`, `finishPasskeyRegistration`, `listPasskeys`, `renamePasskey`, `deletePasskey`, `startPasskeySignIn`, `finishPasskeySignIn`, `startPasskeyMfa`, `finishPasskeyMfa` |
 | `FoxLogin\Frontend\Mfa` | `setupTotp`, `enableTotp`, `disableTotp`, `sendMfaSmsCode`, `setupSmsMfa`, `enableSmsMfa`, `sendSmsMfaCode`, `removeSmsMfa`, `stepUp` |
 | `FoxLogin\Frontend\Sms` | `sendSmsCode`, `signInWithSms` |
@@ -442,11 +442,66 @@ retryable for `access_denied` and `email_not_verified`.
 
 ### Magic links
 
+The email has a link and a six-digit code. The link works once, for 15 minutes, and only in the
+browser that asked for it (PKCE, S256). For that a random verifier has to be kept from the request
+that asks for the link to the request the link comes back with. PHP makes a new client for every
+request, so the default `MemoryStorage` has lost it by then: use one of these two.
+
+**With `PhpSessionStorage`** the SDK keeps the verifier in the visitor's PHP session. Nothing else
+to do:
+
 ```php
+session_start();
+$fox = new FoxLogin(['publishableKey' => 'pk_live_eu_...', 'storage' => new PhpSessionStorage()]);
+
 $fox->sendMagicLink(['email' => $email, 'redirectUri' => 'https://your.app/auth/callback']); // link_sent
-// On https://your.app/auth/callback?fox_magic=…&fox_region=…
-$r = $fox->handleRedirect($_GET); // signs in; no state check (the link may open in another browser)
+// On https://your.app/auth/callback?fox_magic=…&fox_region=…, with the same storage:
+$r = $fox->handleRedirect($_GET); // like signIn()
 ```
+
+**With another session** (Laravel, Symfony, your own), or a client that several visitors share,
+keep the verifier yourself in the visitor's own server-side session:
+
+```php
+use FoxLogin\FoxLogin;
+use FoxLogin\Frontend\MagicLink;
+
+$pkce = FoxLogin::createPkce();
+session(['magic_verifier' => $pkce['verifier']]);           // Laravel's session, for example
+$fox->sendMagicLink(['email' => $email, 'redirectUri' => 'https://your.app/auth/callback',
+    'codeChallenge' => $pkce['challenge']]);                // the SDK stores nothing
+
+// On https://your.app/auth/callback, for the same visitor:
+$r = MagicLink::handleMagicLinkRedirect($fox, $request->query(), ['codeVerifier' => session('magic_verifier')]);
+```
+
+It returns `null` for any other URL, so a page that also takes social returns calls it first and
+`$fox->handleRedirect($query, $state)` after it. `signInWithMagicLink()` takes `codeVerifier` too.
+
+**Do not share one client, or one storage, between visitors with the stored verifier.** A storage
+holds one verifier: one visitor's verifier would be used for another. This matters for
+long-running servers (Octane, Swoole, RoadRunner) and for a storage with a fixed place, such as a
+file or a cache key. A command-line or desktop program with one user can keep it in any storage
+that lasts.
+
+The SDK keeps the verifier for 15 minutes after the last request (`<session key>:magic`). Asking
+again keeps it, so an earlier link still works.
+
+**The email was opened on another device:** the person types the six-digit code from the same
+email where they asked for the link.
+
+```php
+$r = $fox->signInWithMagicLinkCode(['email' => $email, 'code' => '482913']); // + 'codeVerifier' if you keep it
+```
+
+`FoxLoginError` codes (`getErrorCode()`):
+
+- `link_other_browser` (400): the link was opened in another browser than the one that asked for
+  it. Nobody is signed in and the link stays usable: ask the person to open it in the browser
+  where they asked for it, or to type the code there.
+- `magic_link_not_started` (status 0, nothing is sent): the code was entered where no link was
+  asked for in the last 15 minutes. Send a new link.
+- `invalid_link`, `invalid_code` (400): wrong, already used or expired.
 
 ### Two-factor by SMS
 
