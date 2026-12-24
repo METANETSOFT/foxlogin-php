@@ -23,7 +23,7 @@ final class SplitTest extends TestCase
 {
     private const FEATURE_METHODS = [
         'startPasskeyRegistration', 'listPasskeys', 'googleSignInUrl', 'oauthSignInUrl', 'handleRedirect',
-        'sendMagicLink', 'signInWithMagicLink', 'setupTotp', 'stepUp', 'sendSmsCode', 'signInWithSms',
+        'sendMagicLink', 'signInWithMagicLink', 'signInWithMagicLinkCode', 'setupTotp', 'stepUp', 'sendSmsCode', 'signInWithSms',
         'hostedSignInUrl', 'handleHostedRedirect', 'lookupInvitation', 'acceptInvitation',
     ];
 
