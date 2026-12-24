@@ -270,7 +270,7 @@ final class FoxLoginV010Test extends TestCase
         self::assertSame([], $this->http->requests);
     }
 
-    public function testMagicLinksSignInAtTheLinksRegionWithoutAStateCheck(): void
+    public function testMagicLinksSignInAtTheLinksRegionWithTheKeptVerifierNotTheState(): void
     {
         $this->route('POST', 'eu.auth.foxlogin.app/v1/client/locate', 200, ['region' => 'TR', 'host' => self::TR]);
         $this->route('POST', 'tr.auth.foxlogin.app/v1/client/sign_in/magic_link', 202, ['status' => 'link_sent']);
@@ -278,15 +278,20 @@ final class FoxLoginV010Test extends TestCase
 
         $fox = $this->fox();
         self::assertSame(['status' => 'link_sent'], $fox->sendMagicLink(['email' => 'ayse@anka.com.tr', 'redirectUri' => 'https://app.test/magic']));
+        $sent = self::bodyOf($this->requestTo('tr.auth.foxlogin.app/v1/client/sign_in/magic_link'));
+        $challenge = $sent['code_challenge'] ?? '';
         self::assertSame(
-            ['email' => 'ayse@anka.com.tr', 'redirect_uri' => 'https://app.test/magic'],
-            self::bodyOf($this->requestTo('tr.auth.foxlogin.app/v1/client/sign_in/magic_link'))
+            ['email' => 'ayse@anka.com.tr', 'redirect_uri' => 'https://app.test/magic', 'code_challenge' => $challenge],
+            $sent
         );
 
-        // Opened in another browser: the kept state differs, the link still signs in.
+        // The kept verifier ties the link to this client; a state kept for something else does not matter.
         $result = $fox->handleRedirect(['fox_magic' => 'mlt_abc', 'fox_region' => 'TR'], 'kept-elsewhere');
         self::assertSame('signed_in', $result['status'] ?? null);
-        self::assertSame(['token' => 'mlt_abc'], self::bodyOf($this->requestTo('tr.auth.foxlogin.app/v1/client/sign_in/magic_link/verify')));
+        $verify = self::bodyOf($this->requestTo('tr.auth.foxlogin.app/v1/client/sign_in/magic_link/verify'));
+        self::assertSame(['token', 'code_verifier'], array_keys($verify));
+        self::assertSame('mlt_abc', $verify['token']);
+        self::assertSame($challenge, rtrim(strtr(base64_encode(hash('sha256', $verify['code_verifier'], true)), '+/', '-_'), '='));
         self::assertSame('at4', $fox->getToken());
     }
 
