@@ -251,8 +251,8 @@ final class FoxLoginV010Test extends TestCase
     public function testSocialProvidersAndRedirectErrors(): void
     {
         $fox = $this->fox();
-        $url = $fox->oauthSignInUrl(['provider' => 'github', 'redirectUri' => 'https://app.test/cb', 'state' => 's1']);
-        self::assertSame(self::EU . '/v1/oauth/github/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fapp.test%2Fcb&state=s1', $url);
+        $url = $fox->oauthSignInUrl(['provider' => 'github', 'redirectUri' => 'https://app.test/cb', 'state' => 's1', 'codeChallenge' => 'c1']);
+        self::assertSame(self::EU . '/v1/oauth/github/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fapp.test%2Fcb&state=s1&code_challenge=c1&code_challenge_method=S256', $url);
         foreach (['microsoft', 'apple'] as $provider) {
             self::assertStringContainsString("/v1/oauth/{$provider}/start?", $fox->oauthSignInUrl(['provider' => $provider, 'redirectUri' => 'https://app.test/cb']));
         }
