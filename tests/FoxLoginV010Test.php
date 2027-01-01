@@ -263,8 +263,8 @@ final class FoxLoginV010Test extends TestCase
         $denied = self::expectError(fn () => $fox->handleRedirect(['fox_error' => 'access_denied', 'state' => 's1'], 's1'), 'access_denied');
         self::assertSame('The sign-in did not finish (access_denied).', $denied->getMessage());
         self::assertFalse($denied->isRetryable());
-        self::assertFalse(self::expectError(fn () => $fox->handleRedirect(['fox_error' => 'email_not_verified']), 'email_not_verified')->isRetryable());
-        self::assertTrue(self::expectError(fn () => $fox->handleRedirect(['fox_error' => 'provider_error']), 'provider_error')->isRetryable());
+        self::assertFalse(self::expectError(fn () => $fox->handleRedirect(['fox_error' => 'email_not_verified', 'state' => 's1'], 's1'), 'email_not_verified')->isRetryable());
+        self::assertTrue(self::expectError(fn () => $fox->handleRedirect(['fox_error' => 'provider_error', 'state' => 's1'], 's1'), 'provider_error')->isRetryable());
         self::expectError(fn () => $fox->handleRedirect(['fox_code' => 'c', 'state' => 'other'], 's1'), 'invalid_state');
         self::assertNull($fox->handleRedirect(['page' => '2']));
         self::assertSame([], $this->http->requests);
