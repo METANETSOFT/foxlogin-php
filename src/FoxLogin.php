@@ -94,7 +94,7 @@ final class FoxLogin extends FoxLoginFrontend
      * application's own when set up in the dashboard), so the URL is the same in both modes.
      * Keep `state` in the user's session and compare it on return.
      *
-     * @param array{redirectUri: string, state?: string, country?: string} $input
+     * @param array{redirectUri: string, state?: string, codeChallenge?: string, country?: string} $input
      */
     public function googleSignInUrl(array $input): string
     {
@@ -107,7 +107,7 @@ final class FoxLogin extends FoxLoginFrontend
      * every provider. Any other provider throws `invalid_provider` (status 0,
      * `getDetails()['field'] === 'provider'`).
      *
-     * @param array{provider: string, redirectUri: string, state?: string, country?: string} $input
+     * @param array{provider: string, redirectUri: string, state?: string, codeChallenge?: string, country?: string} $input
      */
     public function oauthSignInUrl(array $input): string
     {
@@ -135,10 +135,10 @@ final class FoxLogin extends FoxLoginFrontend
      * @param array<string, mixed> $query
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}|array{status: 'country_required', ticket: string}|array{status: 'profile_required', ticket: string, fields: list<string>, country: ?string}|null
      */
-    public function handleRedirect(array $query, ?string $expectedState = null): ?array
+    public function handleRedirect(array $query, ?string $expectedState = null, ?string $codeVerifier = null): ?array
     {
         return Frontend\MagicLink::handleMagicLinkRedirect($this, $query)
-            ?? Frontend\Social::handleRedirect($this, $query, $expectedState);
+            ?? Frontend\Social::handleRedirect($this, $query, $expectedState, $codeVerifier);
     }
 
     /**
@@ -156,9 +156,9 @@ final class FoxLogin extends FoxLoginFrontend
      *
      * @return array{status: 'signed_in', user: User}|array{status: 'mfa_required'|'mfa_setup_required', mfaToken: string}
      */
-    public function exchangeGoogleCode(string $code, ?string $region = null): array
+    public function exchangeGoogleCode(string $code, ?string $region = null, ?string $codeVerifier = null): array
     {
-        return Frontend\Social::exchangeGoogleCode($this, $code, $region);
+        return Frontend\Social::exchangeGoogleCode($this, $code, $region, $codeVerifier);
     }
 
     /**

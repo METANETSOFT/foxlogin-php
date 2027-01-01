@@ -270,16 +270,24 @@ accounts. `signUp()` rejects a malformed email (`invalid_email`) or profile phon
 
 ### Sign in with Google
 
+With a per-visitor `storage` (`PhpSessionStorage`) you may leave `state` and PKCE to the SDK: pass
+only `redirectUri`, then call `handleRedirect($_GET)`. A return that cannot be checked throws
+`invalid_state`.
+
 ```php
 // Sign-in page: redirect the browser (the redirect URI must be listed under Redirect URLs).
+// state and PKCE are mandatory: keep both in the visitor's session.
+$pkce = FoxLogin::createPkce();
 $_SESSION['fox_state'] = bin2hex(random_bytes(16));
+$_SESSION['fox_verifier'] = $pkce['verifier'];
 header('Location: ' . $fox->googleSignInUrl([
     'redirectUri' => 'https://your.app/auth/callback',
     'state' => $_SESSION['fox_state'],
+    'codeChallenge' => $pkce['challenge'],
 ]));
 
 // https://your.app/auth/callback — checks the state, then signs in or asks for more:
-$r = $fox->handleRedirect($_GET, $_SESSION['fox_state'] ?? null); // null: not a Fox Login return
+$r = $fox->handleRedirect($_GET, $_SESSION['fox_state'] ?? null, $_SESSION['fox_verifier'] ?? null); // null: not a Fox Login return
 if ($r === null) {
     // not a Fox Login return
 } elseif ($r['status'] === 'country_required') {

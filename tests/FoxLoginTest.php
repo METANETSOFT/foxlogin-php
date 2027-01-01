@@ -175,17 +175,17 @@ final class FoxLoginTest extends TestCase
         ];
         $fox = new FoxLogin(['publishableKey' => 'pk_live_eu_x', 'httpClient' => $http->client]);
 
-        $url = $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb', 'state' => 's1', 'country' => 'TR']);
+        $url = $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb', 'state' => 's1', 'codeChallenge' => 'c1', 'country' => 'TR']);
         $parts = parse_url($url);
         self::assertSame('https://eu.auth.foxlogin.app/v1/oauth/google/start', $parts['scheme'] . '://' . $parts['host'] . $parts['path']);
         parse_str($parts['query'], $query);
-        self::assertSame(['publishable_key' => 'pk_live_eu_x', 'redirect_uri' => 'https://a.example/cb', 'state' => 's1', 'country' => 'TR'], $query);
-        self::assertStringNotContainsString('state=', $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb']));
+        self::assertSame(['publishable_key' => 'pk_live_eu_x', 'redirect_uri' => 'https://a.example/cb', 'state' => 's1', 'code_challenge' => 'c1', 'code_challenge_method' => 'S256', 'country' => 'TR'], $query);
+        self::assertStringContainsString('code_challenge_method=S256', $fox->googleSignInUrl(['redirectUri' => 'https://a.example/cb']));
 
         $fox->getAppConfig(); // cached from here on, so the region lookups below send nothing
         self::assertSame('signed_in', $fox->exchangeGoogleCode('fx1')['status']);
         self::assertSame('/v1/client/oauth/token', $http->lastRequest()->getUri()->getPath());
-        self::assertSame(['code' => 'fx1'], $http->lastRequestBody());
+        self::assertSame(['code', 'code_verifier'], array_keys($http->lastRequestBody()));
         self::assertSame('at7', $fox->getToken());
 
         $result = $fox->completeGoogleSignUp(['ticket' => 'fxc_1', 'country' => 'TR']);
@@ -498,9 +498,9 @@ final class FoxLoginTest extends TestCase
         self::assertSame(['status' => 'profile_required', 'ticket' => 'fxc_2', 'fields' => ['username', 'phone'], 'country' => 'DE'], $r);
         self::assertSame(
             ['status' => 'country_required', 'ticket' => 'fxc_3'],
-            $fox->handleRedirect(['fox_status' => 'country_required', 'fox_ticket' => 'fxc_3'])
+            $fox->handleRedirect(['fox_status' => 'country_required', 'fox_ticket' => 'fxc_3', 'state' => 's1'], 's1')
         );
-        self::assertNull($fox->handleRedirect(['fox_status' => 'profile_required', 'fox_ticket' => 't', 'fox_fields' => 'username'])['country']);
+        self::assertNull($fox->handleRedirect(['fox_status' => 'profile_required', 'fox_ticket' => 't', 'fox_fields' => 'username', 'state' => 's1'], 's1')['country']);
 
         try {
             $fox->handleRedirect(['fox_error' => 'access_denied', 'state' => 'x'], 's1');
@@ -539,7 +539,7 @@ final class FoxLoginTest extends TestCase
             'httpClient' => $http->client,
             'regionHosts' => ['TR' => 'http://localhost:8082'],
         ]);
-        $r = $fox->handleRedirect(['fox_code' => 'fx1', 'fox_region' => 'tr']);
+        $r = $fox->handleRedirect(['fox_code' => 'fx1', 'fox_region' => 'tr', 'state' => 's1'], 's1');
         self::assertSame('signed_in', $r['status']);
         self::assertSame('http://localhost:8082/v1/client/oauth/token', (string) $http->lastRequest()->getUri());
         self::assertSame(['code' => 'fx1'], $http->lastRequestBody());

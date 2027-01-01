@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+**Security: social sign-in checks `state` and uses PKCE** (fox-operations#4043, #3966).
+
+- `googleSignInUrl` / `oauthSignInUrl` always send `state` and an S256 `code_challenge`. The SDK
+  makes them (or takes your `state`), keeps them 15 minutes in the client's storage, and
+  `handleRedirect` checks `state` and sends the verifier.
+- **Behaviour change:** a provider return that cannot be checked throws `invalid_state`. If the
+  storage of the callback request is not the one that built the URL, keep `state` yourself and
+  pass it.
+- Web backends: new `codeChallenge` input (pass `state` with it) and `$codeVerifier` argument of
+  `handleRedirect` and `exchangeGoogleCode`. Make the pair with `FoxLogin::createPkce()`.
+
 ## 1.12.1 — 24 December 2026
 
 **Fixed: magic-link sign-in.** In 1.12.0 and earlier `sendMagicLink()` failed with
